@@ -1,0 +1,62 @@
+{
+  "name": "dsh-image-studio",
+  "version": "0.1.0",
+  "description": "Model-driven AI image generation studio for DeepSeek Harness.",
+  "license": "MIT",
+  "author": "hjf2687",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hjf2687/dsh-image-studio.git"
+  },
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/client.js",
+    "lib/client.js.map",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "prompt-library/**",
+    "scripts/**",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "test:settings": "node --test tests/client-settings.test.mjs",
+    "test:prompt-library": "node --test tests/host-prompt-library.test.mjs",
+    "sync:prompt-library": "node scripts/sync-prompt-library.mjs",
+    "verify": "pnpm run typecheck && pnpm run build && pnpm test"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "react": ">=19"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "tsdown": "^0.20.0",
+    "typescript": "^5.9.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "icon": "./icon.svg"
+}
