@@ -3,6 +3,7 @@ import type {
   ParameterField,
   ParameterOption,
   ParameterType,
+  ParameterValue,
   PublicStudioSettings,
 } from '../../shared/types.ts'
 
@@ -18,6 +19,9 @@ export interface FieldDraft {
   /** Stable internal id: never derived from the array position. */
   uid: string
   field: ParameterField
+  /** Raw number/integer input: never coerced while typing (including partial `1.`). */
+  defaultText?: string
+  defaultTextError?: string
   /** Raw textarea content; kept per row so it can never be read for the wrong parameter. */
   optionsText: string
 }
@@ -65,11 +69,90 @@ export function toFieldDrafts(
   fields: readonly ParameterField[] | undefined | null,
   nextUid: () => string = () => createUid('field'),
 ): FieldDraft[] {
-  return (fields ?? []).map(field => ({ uid: nextUid(), field: structuredClone(field), optionsText: optionsToText(field.options) }))
+  return (fields ?? []).map(field => ({ uid: nextUid(), field: structuredClone(field), defaultText: field.type === 'number' || field.type === 'integer' ? String(field.defaultValue ?? '') : undefined, optionsText: optionsToText(field.options) }))
 }
 
 export function fromFieldDrafts(drafts: readonly FieldDraft[]): ParameterField[] {
-  return drafts.map(draft => structuredClone(draft.field))
+  const fields: ParameterField[] = []
+  const errors: Array<{ uid: string; key: string; message: string }> = []
+  for (const draft of drafts) {
+    const field = structuredClone(draft.field)
+    if ((field.type === 'number' || field.type === 'integer') && draft.defaultText !== undefined) {
+      if (draft.defaultText === '') delete field.defaultValue
+      else {
+        const parsed = parseNumberDefault(draft.defaultText, field.type)
+        if (!parsed.ok) errors.push({ uid: draft.uid, key: field.key, message: parsed.message })
+        else field.defaultValue = parsed.value
+      }
+    }
+    fields.push(field)
+  }
+  if (errors.length > 0) throw new FieldDraftParseError(errors)
+  return fields
+}
+
+/** Parse only at blur/save: unlike `Number`, this accepts `1.` but not blank or NaN. */
+export function parseNumberDefault(raw: string, type: 'number' | 'integer'): { ok: true; value: number } | { ok: false; message: string } {
+  const text = raw.trim()
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return { ok: false, message: '请输入有效数字，例如 1.5、-1 或 1.' }
+  const value = Number(text)
+  if (!Number.isFinite(value)) return { ok: false, message: '数字超出可用范围，请输入有限数字' }
+  if (type === 'integer' && !Number.isSafeInteger(value)) return { ok: false, message: '整数必须是安全整数（-9007199254740991 到 9007199254740991）' }
+  return { ok: true, value }
+}
+
+export class FieldDraftParseError extends Error {
+  readonly errors: Array<{ uid: string; key: string; message: string }>
+  constructor(errors: Array<{ uid: string; key: string; message: string }>) {
+    super(errors.map(error => `${error.key || '未命名参数'}：${error.message}`).join('；'))
+    this.name = 'FieldDraftParseError'
+    this.errors = errors
+  }
+}
+
+export interface NumberConstraintIssue {
+  uid?: string
+  key: string
+  label?: string
+  attribute: 'defaultValue' | 'step' | 'min' | 'max' | 'value'
+  message: string
+}
+
+/** Keep invalid numeric metadata out of generation requests and native range/step inputs. */
+export function validateNumberConstraints(fields: readonly ParameterField[], drafts?: readonly FieldDraft[]): NumberConstraintIssue[] {
+  const issues: NumberConstraintIssue[] = []
+  for (let index = 0; index < fields.length; index += 1) {
+    const field = fields[index]
+    if (field.type !== 'number' && field.type !== 'integer') continue
+    const uid = drafts?.[index]?.uid
+    const add = (attribute: NumberConstraintIssue['attribute'], message: string) => issues.push({ uid, key: field.key, label: field.label, attribute, message })
+    const numeric = (attribute: 'defaultValue' | 'step' | 'min' | 'max') => {
+      const raw = field[attribute]
+      if (raw === undefined) return null
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || (field.type === 'integer' && !Number.isSafeInteger(raw))) { add(attribute, `${attribute === 'defaultValue' ? '默认值' : attribute === 'step' ? '步长' : attribute === 'min' ? '最小值' : '最大值'}必须是${field.type === 'integer' ? '安全整数' : '有限数字'}`); return null }
+      return raw
+    }
+    const min = numeric('min')
+    const max = numeric('max')
+    const step = numeric('step')
+    const defaultValue = numeric('defaultValue')
+    if (step !== null && step <= 0) add('step', '步长必须是大于 0 的有限数字')
+    if (min !== null && max !== null && min > max) add('max', '最大值不能小于最小值')
+    for (const [attribute, value] of [['defaultValue', defaultValue], ['min', min], ['max', max]] as const) {
+      if (value === null) continue
+      if (min !== null && value < min) add(attribute, '数值不能小于最小值')
+      if (max !== null && value > max) add(attribute, '数值不能大于最大值')
+    }
+    if (step !== null && step > 0 && defaultValue !== null) {
+      const steps = (defaultValue - (min ?? 0)) / step
+      if (Math.abs(steps - Math.round(steps)) >= 1e-8) add('defaultValue', '默认值必须是步长的整数倍')
+    }
+    if (step !== null && step > 0 && min !== null && max !== null) {
+      const offset = (max - min) / step
+      if (!Number.isSafeInteger(offset)) add('step', '最小值到最大值之间的步数必须是安全整数')
+    }
+  }
+  return issues
 }
 
 /** Smallest unused `paramN` key, so a deletion leaves no numbering hole and cannot duplicate. */
@@ -101,7 +184,20 @@ export function updateFieldDraft(drafts: readonly FieldDraft[], uid: string, cha
       optionsText = ''
     }
     if (typeChanged && nextType === 'select') field.options = parseOptionsText(optionsText, nextType)
-    return { uid: draft.uid, field, optionsText }
+    const defaultText = field.type === 'number' || field.type === 'integer' ? String(field.defaultValue ?? '') : undefined
+    return { uid: draft.uid, field, optionsText, defaultText }
+  })
+}
+
+export function updateFieldDefaultText(drafts: readonly FieldDraft[], uid: string, text: string): FieldDraft[] {
+  return drafts.map(draft => draft.uid === uid ? { ...draft, defaultText: text } : draft)
+}
+
+export function setFieldDefaultValue(drafts: readonly FieldDraft[], uid: string, value: ParameterValue | undefined): FieldDraft[] {
+  return drafts.map(draft => {
+    if (draft.uid !== uid) return draft
+    const field = { ...draft.field, defaultValue: value }
+    return { ...draft, field, defaultText: field.type === 'number' || field.type === 'integer' ? String(value ?? '') : undefined }
   })
 }
 

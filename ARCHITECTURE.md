@@ -106,12 +106,13 @@ API 响应统一 `{ ok: true, data }` 或 `{ ok: false, error: { code,message } 
 
 ## Client 实现
 
-React/JSX，React 与 Cordis 使用 DSH shared modules。组件样式使用 `--dsw-alias-*` 语义变量。SVG 图标为本插件自有，无图标库、无组件库、无 Tailwind。构建产生 Node ESM `lib/index.js` 与 DSH lazy-CJS `lib/client.js`。
+React/JSX，React 与 Cordis 使用 DSH shared modules。组件样式使用 `--dsw-alias-*` 语义变量，Client 入口通过 `ensureStylesInjected()` 全局注入一次，工具卡与侧栏图标不再重复携带样式表。SVG 图标为本插件自有，无图标库、无组件库、无 Tailwind。构建产生 Node ESM `lib/index.js` 与 DSH lazy-CJS `lib/client.js`。
 
 设置页约定：
 
 - 偏好（默认模型/目录/AI 策略）以「Host 值 + 稀疏 overlay」编辑，保存时用 `preferencesPatch()` 只提交真正变化的字段；「设为默认」单独提交 `{ defaultModelId }`，不触发整表写回，因此不会覆盖未保存的偏好。
-- 供应商/模型编辑器通过 `onDirtyChange` 上报未保存状态，切换节点前 `window.confirm` 提示；保存/删除成功后清除标记。
+- 供应商/模型编辑器通过 `onDirtyChange` 上报未保存状态，切换节点前 `window.confirm` 提示；保存/删除成功后清除标记。保存期间用同步锁与禁用控件阻止重复提交，不会吞掉请求期间的新编辑。
+- 数字/整数默认值在编辑期间保留原始字符串（支持 `1.`、`-` 等中间态），失焦或保存时解析；非法值不会转换为 `NaN` 发给 Host。
 - 参数行使用 `settings/draft.ts` 的稳定 `uid`（`FieldDraft`）作为 React key，选项文本随行存放，杜绝用数组下标当 key 导致的串字段。
 - 默认模型下拉由 `defaultModelCatalog()` 生成，只含启用供应商下的启用模型，与 Host 校验同源；不可用项显示原因而不是可选中。
 

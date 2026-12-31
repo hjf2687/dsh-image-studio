@@ -7,12 +7,15 @@ const {
   fromFieldDrafts,
   addFieldDraft,
   updateFieldDraft,
+  updateFieldDefaultText,
   setFieldOptionsText,
   removeFieldDraft,
   duplicateFieldKeys,
   nextParameterKey,
   parseOptionsText,
   optionsToText,
+  parseNumberDefault,
+  validateNumberConstraints,
   preferencesFromSettings,
   preferencesSignature,
   preferencesPatch,
@@ -36,6 +39,28 @@ const settings = () => ({
 
 let sequence = 0
 const uid = () => `uid-${++sequence}`
+
+test('numeric defaults accept partial input and reject invalid saved values', () => {
+  assert.deepEqual(parseNumberDefault('1.', 'number'), { ok: true, value: 1 })
+  assert.deepEqual(parseNumberDefault('-1', 'integer'), { ok: true, value: -1 })
+  assert.deepEqual(parseNumberDefault('0.5', 'number'), { ok: true, value: 0.5 })
+  assert.equal(parseNumberDefault('-', 'number').ok, false)
+  assert.equal(parseNumberDefault('1.5', 'integer').ok, false)
+  assert.equal(parseNumberDefault('Infinity', 'number').ok, false)
+  const drafts = toFieldDrafts([
+    { key: 'steps', apiName: 'steps', label: '步数', type: 'integer', min: 1, max: 10, step: 2, defaultValue: 3 },
+    { key: 'scale', apiName: 'scale', label: '比例', type: 'number', min: 0, max: 1, step: 0.5, defaultValue: 0.3 },
+  ])
+  const issues = validateNumberConstraints(drafts.map(item => item.field), drafts)
+  assert.deepEqual(issues.map(issue => issue.key), ['steps', 'scale'])
+  assert.ok(issues.every(issue => issue.uid))
+  const editable = toFieldDrafts([{ key: 'scale', apiName: 'scale', label: '比例', type: 'number', defaultValue: 0.5 }])
+  const changed = updateFieldDraft(editable, editable[0].uid, { type: 'integer' })
+  assert.equal(changed[0].field.defaultValue, 0.5)
+  assert.equal(changed[0].defaultText, '0.5')
+  const typed = updateFieldDefaultText(changed, changed[0].uid, '2.')
+  assert.equal(fromFieldDrafts(typed)[0].defaultValue, 2)
+})
 
 test('field drafts keep a stable uid independent of array position', () => {
   const drafts = toFieldDrafts([

@@ -4,7 +4,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { syncPromptLibrary } from '../scripts/sync-prompt-library.mjs'
 
 const host = await import(process.env.IMAGE_STUDIO_TEST_SOURCE === '1' ? '../src/host/index.ts' : '../lib/index.js')
@@ -142,6 +143,12 @@ test('package ships the snapshot and the sync script', async () => {
   assert(manifest.files.includes('prompt-library/**'))
   assert(manifest.files.includes('scripts/**'))
   assert.equal(manifest.scripts['sync:prompt-library'], 'node scripts/sync-prompt-library.mjs')
+  assert.equal(manifest.engines.node, '>=24')
+  assert.match(manifest.packageManager, /^pnpm@\d+\.\d+\.\d+$/)
+  assert.equal(manifest.scripts.prepack, 'pnpm run verify')
+  assert.equal(manifest.peerDependencies['@deepseek-ai/cordis'], '~4.1.0')
+  assert.equal(manifest.devDependencies['@deepseek-ai/cordis'], '~4.1.0')
+  assert.equal(manifest.peerDependencies.react, '>=19 <20')
   const directory = resolvePromptLibraryDirectory()
   for (const name of ['tags.json', '25_人物名.json', '80_NSFW.json', 'presets.json']) {
     await stat(path.join(directory, name))
@@ -582,7 +589,7 @@ test('sync script copies only JSON payloads and keeps presets separate', async t
   await writeFile(path.join(source, 'notes.txt'), 'not copied')
   const sourceBefore = (await readdir(source)).sort()
 
-  const summary = await syncPromptLibrary({ source, target, quiet: true })
+  const summary = await syncPromptLibrary({ source, target, dryRun: false, quiet: true })
   assert.equal(summary.dryRun, false)
   assert.deepEqual(summary.copied.sort(), ['10_a.json', 'tags.json'])
   assert.equal(summary.presets, 'presets.json')
@@ -598,7 +605,7 @@ test('sync script copies only JSON payloads and keeps presets separate', async t
   await unlink(path.join(source, '10_a.json'))
   await writeJson(source, '20_b.json', { order: [], tags: { B: [{ t: 'beta', z: '乙' }] } })
   await writeFile(path.join(target, 'SOURCE.md'), '# stale provenance\n')
-  const second = await syncPromptLibrary({ source, target, quiet: true })
+  const second = await syncPromptLibrary({ source, target, dryRun: false, quiet: true })
   assert.deepEqual(second.removedStale, ['10_a.json'])
   const after = (await readdir(target)).sort()
   assert.deepEqual(after, ['20_b.json', 'presets.json', 'tags.json'].sort())
@@ -613,5 +620,5 @@ test('sync script copies only JSON payloads and keeps presets separate', async t
   await assert.rejects(syncPromptLibrary({ source: path.join(root, 'missing'), target, quiet: true }), /not a readable directory/)
   const emptySource = path.join(root, 'empty-source')
   await mkdir(emptySource)
-  await assert.rejects(syncPromptLibrary({ source: emptySource, target, quiet: true }), /No library JSON files/)
+  await assert.rejects(syncPromptLibrary({ source: emptySource, target, dryRun: false, quiet: true }), /Refusing incomplete source/)
 })

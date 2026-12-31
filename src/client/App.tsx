@@ -4,9 +4,10 @@ import { CreatePage } from './CreatePage.tsx'
 import { GalleryPage } from './GalleryPage.tsx'
 import { SettingsPage } from './SettingsPage.tsx'
 import { Icon } from './icons.tsx'
-import { styles } from './styles.ts'
 import { createSequenceGuard, galleryTotalOf } from './gallery-query.ts'
 import type { StudioStateSnapshot } from './gallery-query.ts'
+import type { StudioError } from './media.ts'
+import { createDraftDirty, navigationWarning } from './navigation.ts'
 import { planReuse } from './create-reuse.ts'
 import { createDraftEpoch, releaseDroppedReferences } from './create-upload.ts'
 import type { GalleryImage, ParameterValue, ReferenceInput } from '../shared/types.ts'
@@ -35,7 +36,7 @@ type Tab = 'create' | 'gallery' | 'settings'
 
 export interface CreateSession {
   generating: boolean
-  error: string
+  error?: StudioError | string
   results: GalleryImage[]
   advanced: boolean
 }
@@ -43,7 +44,14 @@ export interface CreateSession {
 /** Re-exported so CreatePage's props do not need a second import path. */
 export type { DraftEpoch } from './create-upload.ts'
 
-const EMPTY_SESSION: CreateSession = { generating: false, error: '', results: [], advanced: false }
+const EMPTY_SESSION: CreateSession = { generating: false, results: [], advanced: false }
+
+export interface NavigationState {
+  dirty: boolean
+  generating: boolean
+}
+
+const EMPTY_NAVIGATION: NavigationState = { dirty: false, generating: false }
 
 export function App() {
   const [tab, setTab] = useState<Tab>('create')
@@ -72,6 +80,18 @@ export function App() {
   // where a FileReader started before the reuse could still append its old file
   // to the replayed draft.
   const draftEpoch = useRef(createDraftEpoch()).current
+  const [createNavigation, setCreateNavigation] = useState<NavigationState>(EMPTY_NAVIGATION)
+  const [settingsNavigation, setSettingsNavigation] = useState<NavigationState>(EMPTY_NAVIGATION)
+  const setCreateNavigationState = useCallback((next: NavigationState) => setCreateNavigation(current => (
+    current.dirty === next.dirty && current.generating === next.generating ? current : next
+  )), [])
+  const setSettingsNavigationState = useCallback((next: NavigationState) => setSettingsNavigation(current => (
+    current.dirty === next.dirty && current.generating === next.generating ? current : next
+  )), [])
+  const navigation: NavigationState = {
+    dirty: tab === 'settings' ? settingsNavigation.dirty : createNavigation.dirty,
+    generating: createNavigation.generating,
+  }
 
   const reload = useCallback(async () => {
     const token = reloadSequence.issue()
@@ -92,6 +112,12 @@ export function App() {
   }, [reloadSequence])
 
   useEffect(() => { void reload() }, [reload])
+  useEffect(() => {
+    if (!navigation.dirty && !navigation.generating) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [navigation.dirty, navigation.generating])
   // Switching to the gallery re-reads the Host index: an image finished while the user was on
   // another tab (or produced by a chat tool call) must appear without a manual page refresh.
   // Depends only on `tab`: including `state` would re-fire on every reload's own setState.
@@ -108,9 +134,18 @@ export function App() {
 
   const modelCount = useMemo(() => state?.settings.models.filter(model => model.enabled).length ?? 0, [state])
   const galleryTotal = galleryTotalOf(state)
-  const goSettings = useCallback(() => setTab('settings'), [])
+  const confirmLeave = useCallback(() => {
+    const warning = navigationWarning(navigation)
+    return !warning || window.confirm(warning)
+  }, [navigation])
+  const goTab = useCallback((next: Tab) => {
+    if (next !== tabRef.current && !confirmLeave()) return
+    setTab(next)
+  }, [confirmLeave])
+  const goSettings = useCallback(() => goTab('settings'), [goTab])
 
   const reuse = useCallback((image: GalleryImage, asReference: boolean) => {
+    if (!confirmLeave()) return
     const models = state?.settings.models.filter(model => model.enabled
       && state.settings.providers.some(provider => provider.id === model.providerId && provider.enabled)) ?? []
     const plan = planReuse({
@@ -142,19 +177,18 @@ export function App() {
     }))
     setTab('create')
     setToast(plan.note ?? (asReference ? '已加入创作页参考图' : '已恢复提示词与模型参数'))
-  }, [state])
+  }, [state, confirmLeave, draftEpoch])
 
   return <main className="ims-root" aria-label="映像工坊">
-    <style>{styles}</style>
     <header className="ims-header" data-window-drag>
       <div className="ims-brand">
         <span className="ims-brand-mark"><Icon name="image" size={22} /></span>
         <div><h1>映像工坊</h1><p>让想法落成画面</p></div>
       </div>
       <nav className="ims-tabs" aria-label="工坊页面">
-        <button className={tab === 'create' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => setTab('create')} aria-current={tab === 'create' ? 'page' : undefined}><Icon name="create" />创作</button>
-        <button className={tab === 'gallery' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => setTab('gallery')} aria-current={tab === 'gallery' ? 'page' : undefined}><Icon name="gallery" />画廊<span className="ims-tab-count" aria-hidden={galleryTotal === 0}>{galleryTotal}</span></button>
-        <button className={tab === 'settings' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => setTab('settings')} aria-current={tab === 'settings' ? 'page' : undefined}><Icon name="settings" />设置</button>
+        <button className={tab === 'create' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => goTab('create')} aria-current={tab === 'create' ? 'page' : undefined}><Icon name="create" />创作</button>
+        <button className={tab === 'gallery' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => goTab('gallery')} aria-current={tab === 'gallery' ? 'page' : undefined}><Icon name="gallery" />画廊<span className="ims-tab-count" aria-hidden={galleryTotal === 0}>{galleryTotal}</span></button>
+        <button className={tab === 'settings' ? 'ims-tab ims-active' : 'ims-tab'} onClick={() => goTab('settings')} aria-current={tab === 'settings' ? 'page' : undefined}><Icon name="settings" />设置</button>
       </nav>
       <div className="ims-header-status" title="已启用模型数量"><span className={modelCount > 0 ? 'ims-status-dot' : 'ims-status-dot ims-status-off'} />{modelCount} 个模型</div>
     </header>
@@ -169,6 +203,7 @@ export function App() {
               <CreatePage
                 state={state} draft={draft} setDraft={setDraft} onGenerated={reload} onGoSettings={goSettings}
                 reuseIntent={reuseIntent} draftEpoch={draftEpoch} active={tab === 'create'} session={session} setSession={setSession}
+                onNavigationStateChange={setCreateNavigationState}
                 onFinished={count => {
                   // Read the live tab through a ref: this callback was created in an earlier
                   // render, so a captured `tab` would report where the user *was*.
@@ -181,7 +216,7 @@ export function App() {
               <GalleryPage state={state} active={tab === 'gallery'} onChanged={reload} onReuse={reuse} />
             </div>
             <div className="ims-tab-panel" hidden={tab !== 'settings'}>
-              <SettingsPage state={state} onChanged={reload} notify={setToast} />
+              <SettingsPage state={state} onChanged={reload} notify={setToast} onNavigationStateChange={setSettingsNavigationState} />
             </div>
           </> : null}
       {error && state && <div className="ims-banner ims-error-banner" role="alert"><Icon name="warning" /><span>{error}</span><button onClick={() => void reload()}>重新加载</button></div>}

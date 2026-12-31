@@ -120,6 +120,10 @@ export interface GalleryImage {
   references?: Array<{ type: string; label: string; role?: string }>
   createdAt: number
   url: string
+  /** Small JPEG preview served separately from the full-resolution original. */
+  thumbnailUrl?: string
+  thumbnailWidth?: number
+  thumbnailHeight?: number
 }
 
 /** Gallery query shared by the paginated HTTP API and the AI gallery tool. */

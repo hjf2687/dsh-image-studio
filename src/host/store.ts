@@ -4,6 +4,7 @@ import {
   copyFile,
   mkdir,
   readFile,
+  lstat,
   readdir,
   rename,
   stat,
@@ -11,6 +12,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
+import sharp from 'sharp'
 import type {
   GalleryImage,
   GalleryPage,
@@ -30,6 +32,8 @@ import { invariant, StudioError } from './errors.ts'
 export interface StoreOptions {
   dataRoot: string
   maxImageBytes?: number
+  /** Test hook for gallery publication failures; production uses node:fs/promises. */
+  writeFileImpl?: typeof writeFile
 }
 
 export interface SettingsPatch {
@@ -60,6 +64,8 @@ export interface DeleteProviderResult {
   providerId: string
   removedModelIds: string[]
 }
+
+export const THUMBNAIL_MAX_EDGE = 480
 
 export interface SaveGalleryImageInput {
   data: Uint8Array
@@ -105,6 +111,35 @@ function clone<T>(value: T): T {
 
 function mediaUrl(fileName: string): string {
   return `/image-studio/media/${encodeURIComponent(fileName)}`
+}
+
+function thumbnailFileName(fileName: string): string {
+  return `${fileName}.thumb.jpg`
+}
+
+function thumbnailUrl(fileName: string): string {
+  return `/image-studio/media-thumbnail/${encodeURIComponent(fileName)}`
+}
+
+/** Publish a derivative atomically, refusing symlinks and preserving any previous valid copy. */
+async function writeThumbnailAtomic(directory: string, fileName: string, data: Uint8Array): Promise<void> {
+  const target = directChild(directory, thumbnailFileName(fileName))
+  const temporary = directChild(directory, `.${thumbnailFileName(fileName)}.${randomUUID()}.tmp`)
+  try {
+    await writeFile(temporary, data, { flag: 'wx', mode: 0o600 })
+    await rename(temporary, target)
+  } finally {
+    await unlink(temporary).catch(() => undefined)
+  }
+}
+
+async function renderThumbnail(data: Uint8Array, width: number, height: number): Promise<{ data: Uint8Array; width: number; height: number }> {
+  const scale = Math.min(1, THUMBNAIL_MAX_EDGE / Math.max(width, height))
+  const targetWidth = Math.max(1, Math.round(width * scale))
+  const targetHeight = Math.max(1, Math.round(height * scale))
+  const rendered = await sharp(data, { limitInputPixels: 100_000_000, animated: false })
+    .rotate().resize(targetWidth, targetHeight, { fit: 'fill' }).jpeg({ quality: 78, mozjpeg: true }).toBuffer()
+  return { data: new Uint8Array(rendered), width: targetWidth, height: targetHeight }
 }
 
 function publicProvider(provider: ProviderConfig): PublicProvider {
@@ -168,6 +203,11 @@ function loadedGallery(input: unknown): GalleryImage[] {
       source: item.source as GalleryImage['source'],
       createdAt: item.createdAt,
       url: mediaUrl(fileName),
+      ...optionalText(item.thumbnailUrl, 'thumbnailUrl') !== undefined ? { thumbnailUrl: optionalText(item.thumbnailUrl, 'thumbnailUrl')! } : {},
+      ...typeof item.thumbnailWidth === 'number' && Number.isInteger(item.thumbnailWidth) && item.thumbnailWidth > 0
+        ? { thumbnailWidth: item.thumbnailWidth as number } : {},
+      ...typeof item.thumbnailHeight === 'number' && Number.isInteger(item.thumbnailHeight) && item.thumbnailHeight > 0
+        ? { thumbnailHeight: item.thumbnailHeight as number } : {},
     }
     for (const key of ['negativePrompt', 'providerId', 'providerName', 'modelId', 'modelName', 'sessionId'] as const) {
       const value = optionalText(item[key], key)
@@ -200,6 +240,7 @@ export class Store {
   readonly settingsFile: string
   readonly galleryFile: string
   private readonly maxImageBytes: number
+  private readonly writeFileImpl: typeof writeFile
   private settings!: StudioSettings
   private settingsRevision = 0
   private gallery: GalleryImage[] = []
@@ -212,6 +253,7 @@ export class Store {
     this.settingsFile = path.join(this.dataRoot, 'settings.json')
     this.galleryFile = path.join(this.dataRoot, 'gallery.json')
     this.maxImageBytes = options.maxImageBytes ?? MAX_IMAGE_BYTES
+    this.writeFileImpl = options.writeFileImpl ?? writeFile
   }
 
   async init(): Promise<void> {
@@ -240,7 +282,7 @@ export class Store {
         ? settingsInput.providers.map(provider => normalizeProvider(provider))
         : []
       const models = Array.isArray(settingsInput.models)
-        ? settingsInput.models.map(model => normalizeModel(model, providers))
+        ? settingsInput.models.map(model => normalizeModel(model, providers, undefined, { validatePollingOrigin: false }))
         : []
       const imageDirectory = settingsInput.imageDirectory ?? defaultDirectory
       invariant(typeof imageDirectory === 'string' && path.isAbsolute(imageDirectory),
@@ -533,45 +575,68 @@ export class Store {
   private async removeOldCopies(oldDirectory: string): Promise<string[]> {
     const failed: string[] = []
     for (const image of this.gallery) {
-      try { await unlink(directChild(oldDirectory, image.fileName)) } catch { failed.push(image.fileName) }
+      try {
+        await unlink(directChild(oldDirectory, image.fileName))
+        if (image.thumbnailUrl) {
+          try { await unlink(directChild(oldDirectory, thumbnailFileName(image.fileName))) } catch { /* Optional derivative. */ }
+        }
+      } catch { failed.push(image.fileName) }
     }
     return failed
   }
 
   async saveImage(input: SaveGalleryImageInput): Promise<GalleryImage> {
+    const [record] = await this.saveImages([input])
+    return record!
+  }
+
+  /** Publish one atomic gallery-index batch only after every input has passed validation. */
+  async saveImages(inputs: SaveGalleryImageInput[]): Promise<GalleryImage[]> {
+    if (inputs.length === 0) return []
     return this.exclusive(async () => {
-      invariant(typeof input.prompt === 'string' && input.prompt.length <= 32_768, 'INVALID_INPUT', 'Invalid image prompt.')
-      invariant(['chat', 'studio', 'import'].includes(input.source), 'INVALID_INPUT', 'Invalid gallery source.')
-      const info = detectImage(input.data, this.maxImageBytes)
-      const fileName = `${Date.now()}-${randomUUID()}.${info.extension}`
-      const target = directChild(this.settings.imageDirectory, fileName)
-      await mkdir(this.settings.imageDirectory, { recursive: true })
-      const record: GalleryImage = {
-        id: randomUUID(),
-        fileName,
-        mediaType: info.mediaType,
-        bytes: input.data.byteLength,
-        width: info.width,
-        height: info.height,
-        prompt: input.prompt,
+      // Prepare and validate every item first, including thumbnails. No file is published
+      // until the whole batch is ready.
+      const prepared: Array<{ input: SaveGalleryImageInput; info: ReturnType<typeof detectImage>; fileName: string; target: string; thumbnailTarget: string; thumbnail?: { data: Uint8Array; width: number; height: number } }> = []
+      for (const input of inputs) {
+        invariant(typeof input.prompt === 'string' && input.prompt.length <= 32_768, 'INVALID_INPUT', 'Invalid image prompt.')
+        invariant(['chat', 'studio', 'import'].includes(input.source), 'INVALID_INPUT', 'Invalid gallery source.')
+        const info = detectImage(input.data, this.maxImageBytes)
+        const fileName = `${Date.now()}-${randomUUID()}.${info.extension}`
+        const thumbnail = await renderThumbnail(input.data, info.width, info.height).catch(() => undefined)
+        prepared.push({
+          input, info, fileName,
+          target: directChild(this.settings.imageDirectory, fileName),
+          thumbnailTarget: directChild(this.settings.imageDirectory, thumbnailFileName(fileName)),
+          ...thumbnail ? { thumbnail } : {},
+        })
+      }
+      const records: GalleryImage[] = prepared.map(({ input, info, fileName, thumbnail }) => ({
+        id: randomUUID(), fileName, mediaType: info.mediaType, bytes: input.data.byteLength,
+        width: info.width, height: info.height, prompt: input.prompt,
         ...input.negativePrompt ? { negativePrompt: input.negativePrompt } : {},
         ...input.provider ? { providerId: input.provider.id, providerName: input.provider.name } : {},
         ...input.model ? { modelId: input.model.id, modelName: input.model.name } : {},
-        params: clone(input.params),
-        source: input.source,
+        params: clone(input.params), source: input.source,
         ...input.sessionId ? { sessionId: input.sessionId } : {},
         ...input.references?.length ? { references: clone(input.references) } : {},
-        createdAt: Date.now(),
-        url: mediaUrl(fileName),
-      }
+        createdAt: Date.now(), url: mediaUrl(fileName),
+        ...thumbnail ? { thumbnailUrl: thumbnailUrl(fileName), thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height } : {},
+      }))
+      await mkdir(this.settings.imageDirectory, { recursive: true })
+      // Register before writing: ENOSPC/EIO can leave a created or partially written file
+      // behind even though writeFile rejects, and that path still needs cleanup.
+      const written: string[] = prepared.flatMap(item => [item.target, ...item.thumbnail ? [item.thumbnailTarget] : []])
       try {
-        await writeFile(target, input.data, { flag: 'wx', mode: 0o600 })
-        await this.persistGallery([...this.gallery, record])
+        for (const item of prepared) {
+          await this.writeFileImpl(item.target, item.input.data, { flag: 'wx', mode: 0o600 })
+          if (item.thumbnail) await writeThumbnailAtomic(this.settings.imageDirectory, item.fileName, item.thumbnail.data)
+        }
+        await this.persistGallery([...this.gallery, ...records])
       } catch (error) {
-        try { await unlink(target) } catch { /* Preserve the original error. */ }
+        await Promise.all(written.map(file => unlink(file).catch(() => undefined)))
         throw error
       }
-      return clone(record)
+      return clone(records)
     })
   }
 
@@ -597,6 +662,26 @@ export class Store {
     return { record: clone(record), data }
   }
 
+  /** Thumbnails are JPEG derivatives; an absent file simply falls back to the original. */
+  async readThumbnail(fileName: string): Promise<{ data: Uint8Array } | undefined> {
+    this.ready()
+    const record = this.gallery.find(item => item.fileName === fileName && item.thumbnailUrl)
+    if (!record?.thumbnailUrl) return undefined
+    try {
+      const filePath = await verifiedDirectChild(this.settings.imageDirectory, thumbnailFileName(fileName))
+      const details = await lstat(filePath)
+      if (!details.isFile() || details.isSymbolicLink() || details.size <= 0 || details.size > 1024 * 1024) return undefined
+      const data = await readFile(filePath)
+      try {
+        const info = detectImage(data, 1024 * 1024)
+        if (info.mediaType !== 'image/jpeg') return undefined
+      } catch { return undefined }
+      return { data }
+    } catch {
+      return undefined
+    }
+  }
+
   async readGalleryReference(id: string): Promise<{ record: GalleryImage; data: Uint8Array }> {
     const record = this.getGalleryImage(id)
     return this.readMedia(record.fileName)
@@ -605,21 +690,41 @@ export class Store {
   async deleteImage(id: string, deleteFile: boolean): Promise<{ image: GalleryImage; fileDeleted: boolean; notice?: string }> {
     return this.exclusive(async () => {
       const record = this.getGalleryImage(id)
-      let fileDeleted = false
+      let filePath: string | undefined
       if (deleteFile) {
-        try {
-          const { path: filePath } = await this.mediaPath(record.fileName)
-          await unlink(filePath)
-          fileDeleted = true
-        } catch (error) {
+        try { filePath = (await this.mediaPath(record.fileName)).path } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof StudioError && error.status === 404)) throw error
         }
       }
+      const previousGallery = this.gallery
       await this.persistGallery(this.gallery.filter(item => item.id !== id))
-      return {
-        image: record,
-        fileDeleted,
-        ...deleteFile && !fileDeleted ? { notice: 'Index entry removed; its file was already missing.' } : {},
+      if (!deleteFile || filePath === undefined) {
+        return {
+          image: record,
+          fileDeleted: false,
+          ...deleteFile ? { notice: 'Index entry removed; its file was already missing.' } : {},
+        }
+      }
+      try {
+        await unlink(filePath)
+        if (record.thumbnailUrl) {
+          try { await unlink(directChild(this.settings.imageDirectory, thumbnailFileName(record.fileName))) } catch { /* Optional derivative. */ }
+        }
+        return { image: record, fileDeleted: true }
+      } catch (error) {
+        // Restore the committed index if the file could not be removed. ENOENT and the
+        // guarded-path 404 retain their historical idempotent deletion semantics.
+        try { await this.persistGallery(previousGallery) } catch (rollbackError) {
+          throw new StudioError('GALLERY_DELETE_FAILED',
+            'Image file removal failed and the gallery index could not be restored.', 500,
+            { cause: rollbackError })
+        }
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof StudioError && error.status === 404)) throw error
+        return {
+          image: record,
+          fileDeleted: false,
+          notice: 'Index entry removed; its file was already missing.',
+        }
       }
     })
   }
@@ -632,7 +737,7 @@ export class Store {
       let added = 0
       let updated = 0
       for (const entry of entries) {
-        if (!entry.isFile() || !/\.(?:png|jpe?g|webp|gif)$/i.test(entry.name)) continue
+        if (!entry.isFile() || entry.name.endsWith('.thumb.jpg') || !/\.(?:png|jpe?g|webp|gif)$/i.test(entry.name)) continue
         try { safeFileName(entry.name) } catch { continue }
         const filePath = directChild(this.settings.imageDirectory, entry.name)
         try {
@@ -646,8 +751,14 @@ export class Store {
             const url = mediaUrl(entry.name)
             // Rescanning an unchanged file used to bump `updated` and rewrite gallery.json
             // on every scan; only a real metadata change is worth persisting.
-            if (old.mediaType !== info.mediaType || old.bytes !== data.byteLength
-              || old.width !== info.width || old.height !== info.height || old.url !== url) {
+            const changed = old.mediaType !== info.mediaType || old.bytes !== data.byteLength
+              || old.width !== info.width || old.height !== info.height || old.url !== url
+            if (!changed && old.thumbnailUrl && await this.readThumbnail(entry.name)) continue
+            const thumbnail = await renderThumbnail(data, info.width, info.height).catch(() => undefined)
+            if (thumbnail) {
+              try { await writeThumbnailAtomic(this.settings.imageDirectory, entry.name, thumbnail.data) } catch { /* Keep gallery indexing usable. */ }
+            }
+            if (changed || Boolean(old.thumbnailUrl) !== Boolean(thumbnail)) {
               next[index] = {
                 ...old,
                 mediaType: info.mediaType,
@@ -655,14 +766,20 @@ export class Store {
                 width: info.width,
                 height: info.height,
                 url,
+                ...thumbnail ? { thumbnailUrl: thumbnailUrl(entry.name), thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height } : {},
               }
               updated += 1
             }
           } else {
+            const thumbnail = await renderThumbnail(data, info.width, info.height).catch(() => undefined)
+            if (thumbnail) {
+              try { await writeThumbnailAtomic(this.settings.imageDirectory, entry.name, thumbnail.data) } catch { /* Keep gallery indexing usable. */ }
+            }
             next.push({
               id: randomUUID(), fileName: entry.name, mediaType: info.mediaType, bytes: data.byteLength,
               width: info.width, height: info.height, prompt: '', params: {}, source: 'import',
               createdAt: Math.max(1, Math.floor(details.birthtimeMs || details.mtimeMs)), url: mediaUrl(entry.name),
+              ...thumbnail ? { thumbnailUrl: thumbnailUrl(entry.name), thumbnailWidth: thumbnail.width, thumbnailHeight: thumbnail.height } : {},
             })
             added += 1
           }

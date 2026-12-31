@@ -83,6 +83,21 @@ test('object URLs are revoked exactly once', () => {
   assert.equal(livePreviewUrlCount(), 0)
 })
 
+test('duplicate preview URLs are registered once and non-blob URLs are never owned', () => {
+  resetPreviewUrls()
+  const first = createPreviewUrl(fakeBlob(file('a.png')), () => 'blob:shared-preview')
+  const duplicate = createPreviewUrl(fakeBlob(file('b.png')), () => 'blob:shared-preview')
+  const host = createPreviewUrl(fakeBlob(file('c.png')), () => '/image-studio/media-thumbnail/c.jpg')
+  assert.equal(first, duplicate)
+  assert.equal(host, '/image-studio/media-thumbnail/c.jpg')
+  assert.equal(livePreviewUrlCount(), 1)
+  releasePreviewUrl(first)
+  assert.equal(livePreviewUrlCount(), 0)
+  releasePreviewUrl(duplicate)
+  releasePreviewUrl(host)
+  assert.equal(livePreviewUrlCount(), 0)
+})
+
 test('a rejected preview factory does not throw', () => {
   const url = createPreviewUrl(fakeBlob(file('a.png')), () => { throw new Error('no blob support') })
   assert.equal(url, undefined)

@@ -125,6 +125,38 @@ const systemAddressLookup: AddressLookup = async (hostname, options) => {
   return answers.map(answer => ({ address: answer.address, family: answer.family }))
 }
 
+export interface ResolveOptions {
+  signal?: AbortSignal
+  timeoutMs?: number
+}
+
+/** The resolver itself cannot be cancelled; stop awaiting it and always remove listeners. */
+async function resolveWithDeadline(
+  hostname: string,
+  lookupImpl: AddressLookup,
+  options: ResolveOptions,
+): Promise<ResolvedAddress[]> {
+  options.signal?.throwIfAborted()
+  let onAbort: (() => void) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const cancellation = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(options.signal?.reason ?? new DOMException('The operation was cancelled.', 'AbortError'))
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+    if (options.timeoutMs !== undefined) {
+      timer = setTimeout(() => reject(new DOMException('Image URL resolution timed out.', 'TimeoutError')), options.timeoutMs)
+    }
+  })
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => lookupImpl(hostname, { all: true, verbatim: true })),
+      cancellation,
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onAbort) options.signal?.removeEventListener('abort', onAbort)
+  }
+}
+
 /**
  * Resolve a download target and decide which addresses may be connected to.
  *
@@ -137,8 +169,10 @@ export async function resolveValidatedAddresses(
   hostname: string,
   allowPrivate: boolean,
   lookupImpl: AddressLookup = systemAddressLookup,
+  options: ResolveOptions = {},
 ): Promise<ResolvedAddress[]> {
   const host = stripBrackets(hostname)
+  options.signal?.throwIfAborted()
   const literalFamily = isIP(host)
   if (literalFamily !== 0) {
     if (!allowPrivate && isPrivateAddress(host)) throw privateAddressError(host)
@@ -146,8 +180,12 @@ export async function resolveValidatedAddresses(
   }
   let addresses: ResolvedAddress[]
   try {
-    addresses = await lookupImpl(host, { all: true, verbatim: true })
+    addresses = await resolveWithDeadline(host, lookupImpl, options)
   } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('The operation was cancelled.', 'AbortError')
+    if (error instanceof DOMException && error.name === 'TimeoutError') {
+      throw new StudioError('UPSTREAM_TIMEOUT', 'Image URL resolution timed out.', 408, { cause: error })
+    }
     throw new StudioError('UPSTREAM_REQUEST_FAILED', `Image URL host could not be resolved: ${host}.`, 502, { cause: error })
   }
   if (addresses.length === 0) {
@@ -253,7 +291,10 @@ export async function requestImageHop(url: URL, options: ImageHopOptions): Promi
   assertDownloadUrl(url)
   options.signal?.throwIfAborted()
   const hostname = stripBrackets(url.hostname)
-  const addresses = await resolveValidatedAddresses(hostname, options.allowPrivate, options.lookupImpl)
+  const addresses = await resolveValidatedAddresses(hostname, options.allowPrivate, options.lookupImpl, {
+    ...options.signal !== undefined ? { signal: options.signal } : {},
+    timeoutMs: options.timeoutMs,
+  })
   options.signal?.throwIfAborted()
   const transport = url.protocol === 'https:' ? https : http
   return await new Promise<ImageHopResult>((resolve, reject) => {
@@ -293,7 +334,9 @@ export async function requestImageHop(url: URL, options: ImageHopOptions): Promi
       const headers = response.headers
       if (status >= 300 && status < 400) {
         const location = typeof headers.location === 'string' ? headers.location : undefined
-        response.resume()
+        // Redirect bodies are not needed. Destroy instead of resume(): a malicious target
+        // can otherwise stream forever after this hop has already returned.
+        response.destroy()
         response.on('error', () => undefined)
         succeed({ status, ...location !== undefined ? { location } : {}, bytes: new Uint8Array() })
         return

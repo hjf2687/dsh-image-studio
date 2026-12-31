@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Icon } from './icons.tsx'
-import { styles } from './styles.ts'
 
 export function StudioNavIcon() {
-  return <span className="ims-nav-icon"><style>{styles}</style><Icon name="image" size={17} /></span>
+  return <span className="ims-nav-icon"><Icon name="image" size={17} /></span>
 }
 
 function contentOf(block: any): any[] {
@@ -38,9 +37,10 @@ export function ImageToolView(props: any) {
   const confirmationRequired = Boolean(block?.meta?.confirmationRequired ?? block?.message?.meta?.confirmationRequired)
   const text = textOf(block)
   const title = phase !== 'result' ? '正在生成图片' : confirmationRequired ? '等待你的确认' : isError ? '生图未完成' : '图片已生成'
-  return <div className="ims-tool-view"><style>{styles}</style>
+  return <div className="ims-tool-view">
     <div className="ims-tool-heading"><span className={phase === 'result' && !isError && !confirmationRequired ? 'ims-tool-icon ims-tool-done' : 'ims-tool-icon'}>{phase === 'result' && !isError && !confirmationRequired ? <Icon name="check" /> : phase === 'result' ? <Icon name="warning" /> : <span className="ims-spinner" />}</span><div><strong>{title}</strong><span>映像工坊</span></div></div>
     {attachments.length > 0 ? <div className="ims-tool-images">{attachments.map((item, index) => <AttachmentImage key={item.attachment.attachmentId ?? index} attachment={item.attachment} loadImage={props.loadImage} />)}</div> : metaImages.length > 0 && <div className="ims-tool-images">{metaImages.map((image: any) => <a key={image.id} href={image.url} target="_blank" rel="noreferrer" title="打开原图"><img src={image.url} alt={image.prompt || 'AI 生成图片'} /><span>{image.modelName}</span></a>)}</div>}
-    {phase === 'result' && text && <details className="ims-tool-details"><summary>查看结果说明</summary><p>{text}</p></details>}
+    {isError && text && <div className="ims-tool-error" role="alert">{text}</div>}
+    {phase === 'result' && text && (!isError || !text) && <details className="ims-tool-details"><summary>查看结果说明</summary><p>{text}</p></details>}
   </div>
 }

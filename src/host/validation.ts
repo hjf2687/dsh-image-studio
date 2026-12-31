@@ -266,7 +266,7 @@ function jsonValue(input: unknown): unknown {
   throw new StudioError('INVALID_INPUT', 'bodyTemplate must contain only lossless JSON values.')
 }
 
-export function normalizeModel(input: unknown, providers: ProviderConfig[], existing?: ModelConfig): ModelConfig {
+export function normalizeModel(input: unknown, providers: ProviderConfig[], existing?: ModelConfig, options: { validatePollingOrigin?: boolean } = {}): ModelConfig {
   const value = objectInput(input, 'Model')
   const modelId = existing?.id ?? id(value.id, 'Model id')
   if (value.id !== undefined) invariant(value.id === modelId, 'INVALID_INPUT', 'Model id cannot be changed.')
@@ -316,6 +316,12 @@ export function normalizeModel(input: unknown, providers: ProviderConfig[], exis
     invariant(Array.isArray(failureValues) && failureValues.length > 0 && failureValues.every(item => typeof item === 'string'),
       'INVALID_INPUT', 'polling.failureValues must be a non-empty string array.')
     const pollUrl = requiredString(polling.pollUrl, 'polling.pollUrl', 4096)
+    if (options.validatePollingOrigin !== false && /^https?:\/\//i.test(pollUrl)) {
+      let target: URL
+      try { target = new URL(pollUrl) } catch { throw new StudioError('INVALID_INPUT', 'polling.pollUrl is not a valid URL.') }
+      invariant(target.origin === new URL(provider.baseUrl).origin, 'INVALID_INPUT',
+        'polling.pollUrl must stay on the configured provider origin.', 400)
+    }
     const jobIdPath = requiredString(polling.jobIdPath, 'polling.jobIdPath', 1024)
     const statusPath = requiredString(polling.statusPath, 'polling.statusPath', 1024)
     dataPathSegments(jobIdPath)

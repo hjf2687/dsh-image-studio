@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, fetchGalleryPage, jsonInit } from './api.ts'
 import { useDialogFocus } from './gallery-dialog-focus.ts'
+import { ModalLayer } from './ModalLayer.tsx'
+import { galleryMediaDisplay, galleryMediaKind, galleryMediaStyle } from './media.ts'
 import { Icon } from './icons.tsx'
 import {
   GALLERY_ALL, GALLERY_PAGE_SIZE, clampOffsetAfterPage, createSequenceGuard, galleryModelIdOf, gallerySourceFilterOf, gallerySourceOf, galleryTotalOf, hasNextPage, pageCount,
@@ -30,7 +32,7 @@ function ImageDetail({ image, onClose, onChanged, onReuse, visible }: { image: G
   // already be gone, and closing early would hide the failure message.
   // `visible` follows the gallery tab: the panel stays mounted while hidden, and a
   // hidden drawer must not keep intercepting Tab/Escape for the visible page.
-  useDialogFocus(true, panel, onClose, { blocked: deleting, initialFocus: closeButton, visible })
+  useDialogFocus(true, panel, onClose, { blocked: deleting, initialFocus: closeButton, visible, nativeModal: true })
   const remove = async () => {
     setDeleting(true); setError('')
     try {
@@ -41,13 +43,21 @@ function ImageDetail({ image, onClose, onChanged, onReuse, visible }: { image: G
       onClose()
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); setDeleting(false); setConfirming(false) }
   }
-  return <div className="ims-modal-backdrop ims-detail-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
-    <aside ref={panel} className="ims-detail" role="dialog" aria-modal="true" aria-labelledby="ims-detail-title" aria-describedby="ims-detail-prompt">
-      <header className="ims-detail-header"><div><span className="ims-eyebrow">ARTWORK</span><h2 id="ims-detail-title">作品详情</h2></div><button ref={closeButton} className="ims-icon-button" data-autofocus onClick={onClose} aria-label="关闭详情"><Icon name="close" /></button></header>
+  const close = () => { if (!deleting) onClose() }
+  const original = galleryMediaDisplay(image, { original: true })
+  const kind = galleryMediaKind(image)
+  if (!visible) return null
+  return <ModalLayer><div className="ims-modal-backdrop ims-detail-backdrop" onMouseDown={event => event.target === event.currentTarget && close()}>
+    <aside ref={panel} tabIndex={-1} className="ims-detail" role="dialog" aria-modal="true" aria-labelledby="ims-detail-title" aria-describedby="ims-detail-prompt">
+      <header className="ims-detail-header"><div><span className="ims-eyebrow">ARTWORK</span><h2 id="ims-detail-title">作品详情</h2></div><button ref={closeButton} className="ims-icon-button" data-autofocus onClick={close} disabled={deleting} aria-label="关闭详情"><Icon name="close" /></button></header>
       <div className="ims-detail-scroll">
-        <a className="ims-detail-image" href={image.url} target="_blank" rel="noreferrer" title="打开原图"><img src={image.url} alt={image.prompt || image.fileName} /></a>
+        <div className="ims-detail-image">{kind === 'video' ? <><video src={original.src} poster={image.thumbnailUrl} controls preload="metadata" aria-label={image.prompt || image.fileName} /><a className="ims-button ims-secondary" href={original.src} target="_blank" rel="noreferrer">打开视频</a></> : <a href={original.src} target="_blank" rel="noreferrer" title="打开原图"><img src={original.src} width={original.width} height={original.height} alt={image.prompt || image.fileName} /></a>}</div>
         <div className="ims-detail-actions"><button className="ims-button ims-primary" onClick={() => onReuse(image, false)}><Icon name="sparkles" />再次创作</button><button className="ims-button ims-secondary" onClick={() => onReuse(image, true)}><Icon name="copy" />用作参考</button><a className="ims-button ims-secondary" href={image.url} download={image.fileName}><Icon name="download" />下载</a></div>
-        <section className="ims-detail-section"><div className="ims-detail-section-title"><h3>提示词</h3><button aria-live="polite" onClick={async () => { try { await navigator.clipboard?.writeText(image.prompt); setCopied(true); window.setTimeout(() => setCopied(false), 1600) } catch { setError('无法写入剪贴板，请手动选择文本复制') } }}><Icon name={copied ? 'check' : 'copy'} size={14} />{copied ? '已复制' : '复制'}</button></div><p className="ims-detail-prompt" id="ims-detail-prompt">{image.prompt || '（无提示词）'}</p></section>
+        <section className="ims-detail-section"><div className="ims-detail-section-title"><h3>提示词</h3><button aria-live="polite" onClick={async () => {
+          const write = navigator.clipboard?.writeText
+          if (typeof write !== 'function') { setError('当前环境不支持自动复制，请手动选择提示词文本复制'); return }
+          try { await write.call(navigator.clipboard, image.prompt); setCopied(true); window.setTimeout(() => setCopied(false), 1600) } catch { setError('无法写入剪贴板，请手动选择文本复制') }
+        }}><Icon name={copied ? 'check' : 'copy'} size={14} />{copied ? '已复制' : '复制'}</button></div><p className="ims-detail-prompt" id="ims-detail-prompt">{image.prompt || '（无提示词）'}</p></section>
         <section className="ims-detail-section"><h3>生成信息</h3><dl className="ims-meta-grid"><div><dt>模型</dt><dd>{image.modelName ?? '未知'}</dd></div><div><dt>供应商</dt><dd>{image.providerName ?? '—'}</dd></div><div><dt>来源</dt><dd>{sourceNames[image.source]}</dd></div><div><dt>创建时间</dt><dd>{new Date(image.createdAt).toLocaleString('zh-CN')}</dd></div><div><dt>文件</dt><dd title={image.fileName}>{image.fileName}</dd></div><div><dt>大小</dt><dd>{image.width && image.height ? `${image.width} × ${image.height} · ` : ''}{(image.bytes / 1024 / 1024).toFixed(2)} MiB</dd></div></dl></section>
         {Object.keys(image.params).length > 0 && <section className="ims-detail-section"><h3>模型参数</h3><dl className="ims-param-list">{Object.entries(image.params).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl></section>}
         {image.references && image.references.length > 0 && <section className="ims-detail-section"><h3>参考来源</h3><ul className="ims-reference-meta">{image.references.map((reference, index) => <li key={index}><Icon name="image" size={15} /><span>{reference.label}{reference.role ? ` · ${reference.role}` : ''}</span></li>)}</ul></section>}
@@ -55,7 +65,7 @@ function ImageDetail({ image, onClose, onChanged, onReuse, visible }: { image: G
         {error && <div className="ims-alert" role="alert"><Icon name="warning" /><p>{error}</p></div>}
       </div>
     </aside>
-  </div>
+  </div></ModalLayer>
 }
 
 export function GalleryPage({ state, active, onChanged, onReuse }: Props) {
@@ -148,7 +158,7 @@ export function GalleryPage({ state, active, onChanged, onReuse }: Props) {
     {error && <div className="ims-alert" role="alert"><Icon name="warning" /><p>{error}</p><button className="ims-button ims-secondary" onClick={retry}><Icon name="refresh" />重试</button></div>}
     {shownTotal === 0 && !loading ? <div className="ims-empty"><span className="ims-empty-art"><Icon name="gallery" size={38} /></span><h2>{hasFilters ? '没有找到匹配的作品' : '画廊还是一片空白'}</h2><p>{hasFilters ? '试试更短的关键词，或清除来源与模型筛选。' : '去创作页写下第一个画面，或在对话里让 AI 为你生成。'}</p>{hasFilters && <button className="ims-button ims-secondary" onClick={() => { setQuery(''); setSource(GALLERY_ALL); setModelId(GALLERY_ALL); resetOffset() }}>清除筛选</button>}</div>
       : <div className="ims-gallery-grid" aria-busy={loading}>{loading && images.length === 0 ? <div className="ims-empty"><span className="ims-spinner" /><p>正在读取画廊…</p></div>
-        : images.map(image => <article className="ims-art-card" key={image.id}><button className="ims-art-open" onClick={() => setSelected(image)} aria-label={`查看作品：${image.prompt || image.fileName}`}><span className="ims-art-image"><img src={image.url} alt={image.prompt || image.fileName} loading="lazy" decoding="async" /></span><span className="ims-art-body"><span className="ims-art-prompt">{image.prompt || image.fileName}</span><span className="ims-art-meta"><span>{sourceNames[image.source]}</span><span>{image.modelName ?? '本地图片'}</span><time>{new Date(image.createdAt).toLocaleDateString('zh-CN')}</time></span></span></button></article>)}</div>}
+        : images.map(image => { const media = galleryMediaDisplay(image); return <article className="ims-art-card" key={image.id}><button className="ims-art-open" onClick={() => setSelected(image)} aria-label={`查看作品：${image.prompt || image.fileName}`}><span className="ims-art-image" style={galleryMediaStyle(media)}>{galleryMediaKind(image) === 'video' ? <video src={media.src} poster={media.thumbnail ? undefined : image.thumbnailUrl} muted playsInline preload="none" aria-label={image.prompt || image.fileName} /> : <img src={media.src} width={media.width} height={media.height} alt={image.prompt || image.fileName} loading="lazy" decoding="async" onError={event => { if (media.thumbnail && media.src !== image.url) { event.currentTarget.onerror = null; event.currentTarget.src = image.url } }} />}</span><span className="ims-art-body"><span className="ims-art-prompt">{image.prompt || image.fileName}</span><span className="ims-art-meta"><span>{sourceNames[image.source]}</span><span>{image.modelName ?? '本地图片'}</span><time>{new Date(image.createdAt).toLocaleDateString('zh-CN')}</time></span></span></button></article> })}</div>}
     {pages > 1 && <nav className="ims-gallery-pager" aria-label="画廊分页">
       <button className="ims-button ims-secondary" disabled={loading || offset <= 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>上一页</button>
       <span aria-live="polite">第 {currentPage} / {pages} 页</span>

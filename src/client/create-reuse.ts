@@ -100,7 +100,7 @@ export function missingRequiredFields(model: ModelConfig | undefined, params: Re
     .filter(field => field.required)
     .filter(field => {
       const value = params[field.key] ?? field.defaultValue
-      return value === undefined || value === ''
+      return value === undefined || value === '' || (typeof value === 'string' && value.trim() === '')
     })
     .map(field => field.label)
 }
@@ -127,6 +127,8 @@ export function sanitizeReferences(model: ModelConfig | undefined, references: r
 
 export interface AddReferenceResult {
   references: ClientReference[]
+  /** False for duplicates and capacity errors; the caller still owns the input reference. */
+  added: boolean
   error?: string
 }
 
@@ -137,10 +139,10 @@ export interface AddReferenceResult {
  */
 export function addReference(model: ModelConfig | undefined, references: readonly ClientReference[], reference: ClientReference): AddReferenceResult {
   const capacity = referenceCapacity(model)
-  if (capacity === 0) return { references: [...references], error: '当前模型不支持参考图' }
-  if (references.some(item => sameReference(item, reference))) return { references: [...references] }
-  if (references.length >= capacity) return { references: [...references], error: `参考图最多 ${capacity} 张` }
-  return { references: [...references, reference] }
+  if (capacity === 0) return { references: [...references], added: false, error: '当前模型不支持参考图' }
+  if (references.some(item => sameReference(item, reference))) return { references: [...references], added: false }
+  if (references.length >= capacity) return { references: [...references], added: false, error: `参考图最多 ${capacity} 张` }
+  return { references: [...references, reference], added: true }
 }
 
 export function referenceLimitText(capacity: number): string {
@@ -177,7 +179,7 @@ export interface ReusePlan {
 }
 
 function galleryReferenceOf(image: GalleryImage): ClientReference {
-  return { input: { type: 'gallery', id: image.id }, name: image.fileName, url: image.url }
+  return { input: { type: 'gallery', id: image.id }, name: image.fileName, url: image.thumbnailUrl ?? image.url }
 }
 
 /**
@@ -241,6 +243,59 @@ export function validateReferenceDraft(model: ModelConfig | undefined, reference
   return ''
 }
 
+/** Pre-generation guard: the Host would reject these anyway, but silently. */
+export interface ParameterValidationIssue {
+  key: string
+  label: string
+  message: string
+}
+
+/** Validate the same numeric/step/option constraints enforced by the Host. */
+export function validateModelParams(model: ModelConfig | undefined, params: Record<string, ParameterValue>): ParameterValidationIssue[] {
+  const issues: ParameterValidationIssue[] = []
+  for (const field of model?.fields ?? []) {
+    const raw = params[field.key]
+    const value = raw === undefined ? field.defaultValue : raw
+    const fail = (message: string) => issues.push({ key: field.key, label: field.label, message })
+    if (value === undefined || value === null || value === '') {
+      if (field.required) fail(`请填写必填参数“${field.label}”`)
+      continue
+    }
+    if (typeof value === 'string' && value.trim() === '') {
+      if (field.required) fail(`请填写必填参数“${field.label}”`)
+      continue
+    }
+    if (field.type === 'number' || field.type === 'integer') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) { fail(`“${field.label}”必须是有效数字`); continue }
+      if (field.type === 'integer' && !Number.isSafeInteger(value)) { fail(`“${field.label}”必须是安全整数`); continue }
+      if (field.min !== undefined && value < field.min) { fail(`“${field.label}”不能小于 ${field.min}`); continue }
+      if (field.max !== undefined && value > field.max) { fail(`“${field.label}”不能大于 ${field.max}`); continue }
+      if (field.step !== undefined) {
+        const steps = (value - (field.min ?? 0)) / field.step
+        if (Math.abs(steps - Math.round(steps)) >= 1e-8) fail(`“${field.label}”必须为 ${field.step} 的整数倍`)
+      }
+      continue
+    }
+    if (field.type === 'boolean') {
+      if (typeof value !== 'boolean') fail(`“${field.label}”必须是布尔值`)
+      continue
+    }
+    if (field.options && !field.options.some(option => option.value === value)) fail(`“${field.label}”不是可选项`)
+    if (field.type === 'select') continue
+    if (typeof value !== 'string') {
+      fail(`“${field.label}”必须是文本`)
+      continue
+    }
+    if (!field.required && value.trim() === '') continue
+    if (field.type === 'size' && (value.trim() === '' || value.length > 128)) {
+      fail(`“${field.label}”必须是 1–128 个字符的尺寸值`)
+    } else if (value.length > 32_768) {
+      fail(`“${field.label}”不能超过 32768 个字符`)
+    }
+  }
+  return issues
+}
+
 /** Selector helper: ids already used as references, so the picker can mark them. */
 export function referencedGalleryIds(references: readonly ClientReference[]): Set<string> {
   const ids = new Set<string>()
@@ -277,8 +332,6 @@ export function appendReferenceDraft(
   setDraft(current => {
     const added = addReference(model, current.references, reference)
     if (added.error && onError) onError(added.error)
-    return added.error && added.references.length === current.references.length && !added.references.includes(reference)
-      ? current
-      : { ...current, references: added.references }
+    return added.error && !added.added ? current : { ...current, references: added.references }
   })
 }

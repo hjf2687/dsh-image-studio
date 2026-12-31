@@ -366,10 +366,10 @@ export const PROMPT_PRESETS_PATH = '/prompt-library/presets'
 export const PROMPT_PRESET_NAME_MAX = 80
 export const PROMPT_PRESET_TEXT_MAX = 32768
 
-/** Trim, collapse inner whitespace and cap the length; '' means "no name". */
+/** Match the Host: trim only; case and inner whitespace are significant. */
 export function normalizePresetName(value: unknown): string {
   if (typeof value !== 'string') return ''
-  return value.replace(/\s+/gu, ' ').trim().slice(0, PROMPT_PRESET_NAME_MAX)
+  return value.trim().slice(0, PROMPT_PRESET_NAME_MAX)
 }
 
 /** Preset text keeps its inner line breaks; only the edges are trimmed. */
@@ -451,12 +451,9 @@ export function findPresetByName(
   return presets?.find(preset => presetNameKey(preset.name) === wanted)
 }
 
-/**
- * Comparison key for a preset name. The Host matches preset names case-
- * insensitively, so the overwrite confirmation must use the same key.
- */
+/** Host compares preset names exactly after trimming (case is significant). */
 export function presetNameKey(value: unknown): string {
-  return normalizePresetName(value).toLowerCase()
+  return normalizePresetName(value)
 }
 
 /**

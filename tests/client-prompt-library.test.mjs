@@ -441,8 +441,8 @@ test('the preset write contract mirrors the Host routes and limits', () => {
   assert.deepEqual(promptPresetDeleteBody(' 我的预设 '), { name: '我的预设' })
   // Inner line breaks in preset text are preserved, edges are trimmed.
   assert.equal(normalizePresetText('\n line one\nline two \n'), 'line one\nline two')
-  // Names collapse whitespace and cap at the Host limit.
-  assert.equal(normalizePresetName('a\n\tb'), 'a b')
+  // Names only trim edges, matching the Host's exact-name key.
+  assert.equal(normalizePresetName('a\n\tb'), 'a\n\tb')
   assert.equal(normalizePresetName('x'.repeat(200)).length, PROMPT_PRESET_NAME_MAX)
   assert.equal(normalizePresetName(undefined), '')
 })
@@ -458,10 +458,11 @@ test('an empty name or empty target text cannot be saved', () => {
   assert.equal(canSavePresetText(undefined), false)
 })
 
-test('an existing preset name is detected case-insensitively before overwrite', () => {
+test('an existing preset name is detected case-sensitively before overwrite', () => {
   const presets = [{ id: 'p1', name: 'Portrait', text: 'x' }]
-  assert.equal(findPresetByName(presets, 'portrait')?.id, 'p1')
-  assert.equal(findPresetByName(presets, ' PORTRAIT ')?.id, 'p1')
+  assert.equal(findPresetByName(presets, 'portrait'), undefined)
+  assert.equal(findPresetByName(presets, ' PORTRAIT '), undefined)
+  assert.equal(findPresetByName(presets, ' Portrait ')?.id, 'p1')
   assert.equal(findPresetByName(presets, 'landscape'), undefined)
   assert.equal(findPresetByName(presets, ''), undefined)
   assert.equal(findPresetByName(undefined, 'portrait'), undefined)
@@ -471,17 +472,18 @@ test('an overwrite is detected even when the search filtered the clash away', ()
   // The page's `presets` list is filtered by the active query, so a name that
   // was seen before must still be treated as taken.
   const seen = collectPresetNames(new Set(), [{ id: 'p1', name: 'Portrait', text: 'x' }])
-  assert.equal(isKnownPresetName(seen, 'portrait'), true)
-  assert.equal(isKnownPresetName(seen, ' PORTRAIT '), true)
+  assert.equal(isKnownPresetName(seen, 'portrait'), false)
+  assert.equal(isKnownPresetName(seen, ' Portrait '), true)
+  assert.equal(isKnownPresetName(seen, ' PORTRAIT '), false)
   assert.equal(isKnownPresetName(seen, 'landscape'), false)
   assert.equal(isKnownPresetName(seen, ''), false)
   assert.equal(isKnownPresetName(undefined, 'portrait'), false)
   // Deleting removes the clash again, saving adds it back.
   assert.equal(isKnownPresetName(seen, 'new'), false)
   seen.add(presetNameKey('  New  '))
-  assert.equal(isKnownPresetName(seen, 'new'), true)
+  assert.equal(isKnownPresetName(seen, 'Portrait'), true)
   seen.delete(presetNameKey('Portrait'))
-  assert.equal(isKnownPresetName(seen, 'portrait'), false)
+  assert.equal(isKnownPresetName(seen, 'Portrait'), false)
 })
 
 test('a preset write answer replaces the local list without touching the rest', () => {

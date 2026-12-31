@@ -65,6 +65,7 @@ export async function readSessionImages(
   attachments: AttachmentService,
   reference: { type: 'latest' } | { type: 'message'; messageId: string; attachmentId?: string },
   signal?: AbortSignal,
+  limits?: { maxImages: number; maxBytes: number; maxImageBytes: number },
 ): Promise<Array<{ entry: SessionImageEntry; data: Uint8Array }>> {
   const entries = await deriveSessionImages(session)
   const selected = reference.type === 'latest'
@@ -74,10 +75,25 @@ export async function readSessionImages(
   invariant(selected.length > 0, 'SESSION_IMAGE_NOT_FOUND', reference.type === 'latest'
     ? 'No user-message image is available in this session.'
     : 'No image exactly matches the requested messageId and attachmentId.', 404)
+  // Bound metadata and bytes before reading: latest/message can expand to many attachments.
+  if (limits) {
+    invariant(selected.length <= limits.maxImages, 'TOO_MANY_REFERENCES',
+      `Selected message expands to ${selected.length} images; at most ${limits.maxImages} are allowed.`, 413)
+    for (const entry of selected) invariant(entry.attachment.bytes <= limits.maxImageBytes, 'IMAGE_TOO_LARGE',
+      `A session reference exceeds the ${limits.maxImageBytes}-byte limit.`, 413)
+    invariant(selected.reduce((sum, entry) => sum + entry.attachment.bytes, 0) <= limits.maxBytes,
+      'REFERENCES_TOO_LARGE', 'Reference images exceed the aggregate byte limit.', 413)
+  }
   const result: Array<{ entry: SessionImageEntry; data: Uint8Array }> = []
+  let totalBytes = 0
   for (const entry of selected) {
     signal?.throwIfAborted()
+    invariant(!limits || totalBytes + entry.attachment.bytes <= limits.maxBytes, 'REFERENCES_TOO_LARGE',
+      'Reference images exceed the aggregate byte limit.', 413)
     const stored = await attachments.readImage(entry.attachment, signal)
+    invariant(stored.data.byteLength === entry.attachment.bytes, 'SESSION_IMAGE_CHANGED',
+      'A session attachment changed while it was being read.', 409)
+    totalBytes += stored.data.byteLength
     result.push({ entry, data: stored.data })
   }
   return result

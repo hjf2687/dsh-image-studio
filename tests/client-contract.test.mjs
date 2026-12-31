@@ -26,7 +26,7 @@ test('all creation sources use the same host generation endpoint', () => {
   assert.match(create, /source: 'studio'/)
   assert.match(create, /api<GenerationResult>\('\/generate'/)
   const hostGenerator = source('src/host/generator.ts')
-  assert.match(hostGenerator, /this\.store\.saveImage\(/)
+  assert.match(hostGenerator, /this\.store\.saveImages\(/)
 })
 
 test('creation state survives tab switches instead of resetting', () => {
@@ -65,6 +65,20 @@ test('settings page guards unsaved drafts and only sends changed preferences', (
   assert.match(page, /defaultModelCatalog\(state\.settings\)/)
 })
 
+test('saving locks editable fields and deletion cannot hide its failure', () => {
+  assert.match(source('src/client/SettingsPage.tsx'), /disabled=\{saving\}/)
+  assert.match(source('src/client/SettingsEditors.tsx'), /disabled: busy/)
+  assert.match(source('src/client/GalleryPage.tsx'), /if \(!deleting\) onClose\(\)/)
+  assert.match(source('src/client/GalleryPage.tsx'), /disabled=\{deleting\}/)
+})
+
+test('shared styles are installed once instead of per tool card', () => {
+  assert.match(source('src/client/index.tsx'), /ensureStylesInjected\(\)/)
+  assert.doesNotMatch(source('src/client/ToolView.tsx'), /<style>/)
+  assert.doesNotMatch(source('src/client/App.tsx'), /<style>/)
+  assert.match(source('src/client/styles.ts'), /style\.dataset\.imsStyles/)
+})
+
 test('verification order is typecheck, then build, then tests', () => {
   const manifest = JSON.parse(source('package.json'))
   const verify = manifest.scripts?.verify
@@ -86,7 +100,7 @@ test('client bundle materializes through the DSH lazy-CJS loader after build', (
     console,
   }
   vm.runInNewContext(bundle, context, { filename: 'client.js' })
-  assert.equal(registration.id, 'dsh-image-studio')
+  assert.equal(registration.id, '@hjf2687/dsh-image-studio')
   const exports = registration.factory(specifier => {
     if (specifier === 'react') return {}
     if (specifier === 'react/jsx-runtime') return { Fragment: 'fragment', jsx: () => ({}), jsxs: () => ({}) }

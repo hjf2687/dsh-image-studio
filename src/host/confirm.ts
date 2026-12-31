@@ -1,6 +1,6 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { StudioError } from './errors.ts'
-import type { GenerateRequest, ParameterValue, ReferenceInput } from '../shared/types.ts'
+import type { GenerateRequest, ParameterValue, ReferenceInput, ResolvedReference } from '../shared/types.ts'
 
 /** How long an issued confirmation token stays usable. */
 export const CONFIRMATION_TTL_MS = 10 * 60 * 1000
@@ -33,9 +33,20 @@ function referenceKey(reference: ReferenceInput): Record<string, unknown> {
   if (reference.type === 'upload') {
     base.name = reference.name
     base.mediaType = reference.mediaType
-    base.bytes = reference.data.length
+    // Bind the bytes, not just their length: equal-length replacements are different images.
+    base.sha256 = createHash('sha256').update(reference.data).digest('hex')
   }
   return base
+}
+
+/** Stable identity of the attachments actually selected, after expanding dynamic refs. */
+export function resolvedReferenceFingerprint(references: ResolvedReference[]): string {
+  return JSON.stringify(references.map(reference => ({
+    label: reference.label,
+    mediaType: reference.mediaType,
+    role: reference.role ?? null,
+    sha256: createHash('sha256').update(reference.data).digest('hex'),
+  })))
 }
 
 /** Facts about the configuration a request resolves to, not just what the caller sent. */
@@ -47,6 +58,8 @@ export interface FingerprintContext {
   params: Record<string, ParameterValue>
   /** `Store.getSettingsRevision()` at resolution time. */
   configVersion: number
+  /** Actual attachment bytes selected for this request, including dynamic latest/message refs. */
+  resolvedReferences?: ResolvedReference[]
 }
 
 /**
@@ -67,7 +80,11 @@ export function requestFingerprint(request: GenerateRequest, context?: Fingerpri
     params,
     references: (request.references ?? []).map(referenceKey),
     ...context
-      ? { providerId: context.providerId, configVersion: context.configVersion }
+      ? {
+          providerId: context.providerId,
+          configVersion: context.configVersion,
+          resolvedReferences: resolvedReferenceFingerprint(context.resolvedReferences ?? []),
+        }
       : {},
   }))
 }
@@ -81,6 +98,11 @@ export function requestFingerprint(request: GenerateRequest, context?: Fingerpri
  */
 export class ConfirmationLedger {
   private readonly pending = new Map<string, PendingConfirmation>()
+  private readonly now: () => number
+
+  constructor(options: { now?: () => number } = {}) {
+    this.now = options.now ?? Date.now
+  }
 
   private prune(now: number): void {
     for (const [token, entry] of this.pending) {
@@ -95,7 +117,7 @@ export class ConfirmationLedger {
 
   /** Mint a token for a request that is waiting for explicit user confirmation. */
   issue(input: { fingerprint: string, sessionId?: string }): { token: string, expiresAt: number } {
-    const now = Date.now()
+    const now = this.now()
     this.prune(now)
     const token = randomBytes(24).toString('base64url')
     const expiresAt = now + CONFIRMATION_TTL_MS
@@ -114,7 +136,7 @@ export class ConfirmationLedger {
       throw new StudioError('CONFIRMATION_REQUIRED',
         'This confirmation token is unknown or was already used. Ask the user again before generating.', 409)
     }
-    if (entry.expiresAt <= Date.now()) {
+    if (entry.expiresAt <= this.now()) {
       this.pending.delete(input.token)
       throw new StudioError('CONFIRMATION_EXPIRED',
         'The confirmation token expired before the user answered. Ask the user again.', 409)
@@ -122,13 +144,13 @@ export class ConfirmationLedger {
     // A token is single-use regardless of the outcome: comparing before deleting, then
     // deleting on mismatch, stops a probing loop from reusing one mangled token.
     this.pending.delete(input.token)
-    if (entry.fingerprint !== input.fingerprint) {
-      throw new StudioError('CONFIRMATION_MISMATCH',
-        'The confirmed request differs from the one shown to the user, so a new confirmation is required.', 409)
-    }
     if (entry.sessionId !== input.sessionId) {
       throw new StudioError('CONFIRMATION_MISMATCH',
         'The confirmation token was issued for a different session.', 409)
+    }
+    if (entry.fingerprint !== input.fingerprint) {
+      throw new StudioError('CONFIRMATION_MISMATCH',
+        'The confirmed request differs from the one shown to the user, so a new confirmation is required.', 409)
     }
   }
 }

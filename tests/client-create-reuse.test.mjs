@@ -12,6 +12,7 @@ import {
   resolveModel,
   sanitizeReferences,
   supportsReferences,
+  validateModelParams,
   validateReferenceDraft,
 } from '../src/client/create-reuse.ts'
 
@@ -43,7 +44,36 @@ const gallery = (overrides = {}) => ({
   modelName: '模型 m1',
   createdAt: 1,
   url: '/media/g1.png',
+  thumbnailUrl: '/media-thumbnail/g1.jpg', thumbnailWidth: 480, thumbnailHeight: 480,
   ...overrides,
+})
+
+test('parameter validation matches Host constraints before generation', () => {
+  const target = model('m1', { fields: [
+    { key: 'steps', apiName: 'steps', label: '步数', type: 'integer', required: true, min: 1, max: 50, step: 2 },
+    { key: 'seed', apiName: 'seed', label: '种子', type: 'integer' },
+    { key: 'scale', apiName: 'scale', label: '比例', type: 'number', min: -2, max: 2, step: 0.5 },
+    { key: 'quality', apiName: 'quality', label: '质量', type: 'text', required: true },
+  ] })
+  assert.deepEqual(validateModelParams(target, { steps: 23, quality: 'high' }), [])
+  assert.deepEqual(validateModelParams(target, { steps: 20, quality: 'high' }).map(issue => issue.key), ['steps'])
+  assert.deepEqual(validateModelParams(target, { steps: 1.5, quality: 'high' }).map(issue => issue.key), ['steps'])
+  assert.deepEqual(validateModelParams(target, { steps: 23, seed: Number.MAX_SAFE_INTEGER + 1, quality: 'high' }).map(issue => issue.key), ['seed'])
+  assert.deepEqual(validateModelParams(target, { steps: 23, scale: 0.3, quality: 'high' }).map(issue => issue.key), ['scale'])
+  assert.deepEqual(validateModelParams(target, { steps: 23, scale: -0.5, quality: 'high' }), [])
+  assert.deepEqual(validateModelParams(target, { steps: 23, quality: '   ' }).map(issue => issue.key), ['quality'])
+  const flags = model('m1', { fields: [
+    { key: 'flag', apiName: 'flag', label: '开关', type: 'boolean', defaultValue: false },
+    { key: 'note', apiName: 'note', label: '备注', type: 'text' },
+  ] })
+  assert.deepEqual(validateModelParams(flags, {}), [])
+  assert.deepEqual(validateModelParams(flags, { flag: true, note: '   ' }), [])
+  const selects = model('m1', { fields: [
+    { key: 'level', apiName: 'level', label: '等级', type: 'select', options: [{ value: 2, label: '二' }] },
+    { key: 'mode', apiName: 'mode', label: '模式', type: 'select', options: [{ value: false, label: '关' }, { value: true, label: '开' }] },
+  ] })
+  assert.deepEqual(validateModelParams(selects, { level: 2, mode: false }), [])
+  assert.deepEqual(validateModelParams(selects, { level: 3, mode: false }).map(issue => issue.key), ['level'])
 })
 
 test('reference capacity follows the model reference config', () => {
@@ -107,6 +137,7 @@ test('reuse as reference keeps the draft model and resets foreign parameters', (
   assert.equal(plan.ok, true)
   assert.equal(plan.modelId, 'm2')
   assert.deepEqual(plan.reference.input, { type: 'gallery', id: 'g1' })
+  assert.equal(plan.reference.url, '/media-thumbnail/g1.jpg')
   assert.deepEqual(plan.references, [plan.reference])
   // Same model: the user's own parameters survive.
   assert.deepEqual(plan.params, { size: '512x512', steps: 10, quality: 'high' })
@@ -214,6 +245,7 @@ test('adding a reference respects capacity from the live list', () => {
   // Re-adding an existing reference is a no-op, not an error.
   const duplicate = addReference(multi, [first], first)
   assert.equal(duplicate.error, undefined)
+  assert.equal(duplicate.added, false)
   assert.equal(duplicate.references.length, 1)
   const unsupported = addReference(model('m1', { reference: { mode: 'none' } }), [], first)
   assert.match(unsupported.error, /不支持参考图/)
@@ -233,7 +265,7 @@ test('generation pre-checks report the first missing required field', () => {
   ] })
   assert.deepEqual(missingRequiredFields(target, {}), ['尺寸'])
   assert.deepEqual(missingRequiredFields(target, { size: '1024x1024' }), [])
-  assert.deepEqual(missingRequiredFields(target, { size: '   ' }), [])
+  assert.deepEqual(missingRequiredFields(target, { size: '   ' }), ['尺寸'])
   assert.deepEqual(missingRequiredFields(target, { size: '' }), ['尺寸'])
 })
 

@@ -123,7 +123,7 @@ pnpm run sync:prompt-library -- --source "D:\path\to\ComfyUI-PromptLibrary\data"
 node scripts/sync-prompt-library.mjs --source "D:\path\to\ComfyUI-PromptLibrary\data" --dry-run
 ```
 
-同步脚本复制源目录中不以 `_` / `.` 开头的 JSON（含 `tags.json`、`99_自定义.json`），把 `_presets.json` 复制为 `presets.json`，并删除旧版本遗留的 `SOURCE.md`；源目录中已删除的分类文件会从快照移除。同步只改包内只读快照，**不会触碰数据根的用户预设文件 `prompt-presets.json`**。同步后运行 `pnpm run test:prompt-library` 核对条数与解析结果。注意：本快照已做过本地整理，重新同步会覆盖所有本地改动（恢复源目录的 `99_自定义.json`、移除 `25_人物名.json`、覆盖 `30_服饰.json` 等），整理前请先备份。
+同步脚本**默认 dry-run**，只有显式传 `--commit` 才会替换快照；源目录必须包含 `tags.json` 和至少两个普通 JSON 文件，避免残缺目录清空词库。源目录与目标目录必须相互独立：路径相同、目标是源的祖先、或源是目标的子目录都会在读写前拒绝，dry-run 也不例外。替换会先写入同级临时目录，成功后再切换，失败时回滚；若回滚也失败，错误信息会给出旧快照备份位置，便于手动恢复。同步脚本复制源目录中不以 `_` / `.` 开头的 JSON（含 `tags.json`、`99_自定义.json`），把 `_presets.json` 复制为 `presets.json`，并删除旧版本遗留的 `SOURCE.md`；源目录中已删除的分类文件会从快照移除。同步只改包内只读快照，**不会触碰数据根的用户预设文件 `prompt-presets.json`**。同步后运行 `pnpm run test:prompt-library` 核对条数与解析结果。注意：本快照已做过本地整理，重新同步会覆盖所有本地改动（恢复源目录的 `99_自定义.json`、移除 `25_人物名.json`、覆盖 `30_服饰.json` 等），整理前请先备份。
 
 ## 图片与配置存储
 
@@ -144,12 +144,14 @@ node scripts/sync-prompt-library.mjs --source "D:\path\to\ComfyUI-PromptLibrary\
 
 ## 本地构建
 
-需要 Node.js 24+ 与 pnpm：
+需要 Node.js 24+ 与 pnpm 11.9：
 
 ```powershell
 pnpm install
 pnpm run verify
 ```
+
+`prepack` 也会执行同一套验证，避免发布过期或缺失的构建产物。npm 发布包包含 `docs/**`，打包冒烟测试会检查 README 中的相对文档链接都存在于 `npm pack` 文件清单。
 
 `verify` 按固定顺序执行三步，缺一不可：
 
@@ -168,7 +170,7 @@ dsh plugin --profile <profile> add D:\tools\AI\DSH-plugins\dsh-image-studio
 Desktop profile 由 Electron 独占管理，可在其 `package.json` 中添加本地链接：
 
 ```json
-"dsh-image-studio": "link:D:/tools/AI/DSH-plugins/dsh-image-studio"
+"@hjf2687/dsh-image-studio": "link:D:/tools/AI/DSH-plugins/dsh-image-studio"
 ```
 
 并在 Desktop 的 `cordis.patch.yml` 中加入：
@@ -176,7 +178,7 @@ Desktop profile 由 Electron 独占管理，可在其 `package.json` 中添加�
 ```yaml
 - insert:
     - id: image-studio
-      name: 'dsh-image-studio'
+      name: '@hjf2687/dsh-image-studio'
 ```
 
 在 profile 中执行 `pnpm install --ignore-scripts` 建立链接。也可通过 DSH 插件管理界面添加此目录；安装后刷新当前 Web GUI。
@@ -186,6 +188,7 @@ Desktop profile 由 Electron 独占管理，可在其 `package.json` 中添加�
 - 不随插件附带任何供应商密钥，也不会自动导入参考文档中的密钥。
 - 生成接口可能产生费用；开发测试使用本地 Mock，不调用真实付费模型。
 - 供应商错误会限制长度并脱敏；不会把 API 密钥转发给图片下载 URL。
+- 供应商请求手动处理重定向：同源保留请求头，跨源仅保留 `Accept` 与必要的 `Content-Type`，不会把 Authorization、查询串或自定义密钥头转发到新源。
 - 所有 HTTP API 与媒体路由都在处理前调用 DSH Connection 的 `requestRejection`，执行与宿主 `/api` 相同的 Host/Origin 与浏览器会话检查；未认证请求得到 401，跨站来源得到 403。
 - 该检查依赖宿主提供 Connection 服务。宿主**未提供** Connection 时 HTTP API 直接 fail-closed：返回 `HTTP_AUTH_UNAVAILABLE`（503），不再以「不加检查」的方式继续运行；此时只有插件内的对话工具可用，因为它们不走 HTTP。
 - 供应商返回的图片 URL 默认禁止解析到本机、内网、链路本地和保留地址，并逐跳检查重定向；本地服务确有需要时，可单独为该供应商开启 `allowPrivateImageDownloads`。

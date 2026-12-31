@@ -138,7 +138,7 @@ export {
   PROMPT_LIBRARY_SNAPSHOT_DIRECTORY,
 } from './prompt-library.ts'
 export type { LoadPromptLibraryOptions, PromptLibrarySnapshot } from './prompt-library.ts'
-export { ConfirmationLedger, requestFingerprint, CONFIRMATION_TTL_MS } from './confirm.ts'
+export { ConfirmationLedger, requestFingerprint, resolvedReferenceFingerprint, CONFIRMATION_TTL_MS } from './confirm.ts'
 export type { FingerprintContext } from './confirm.ts'
 export {
   assertPublicDownloadTarget,

@@ -6,6 +6,7 @@ interface Props {
   value: ParameterValue | undefined
   onChange: (key: string, value: ParameterValue) => void
   disabled?: boolean
+  error?: string
   /**
    * Fired when a free-form text control gains focus. The create page uses it to
    * remember that this field is the prompt-library insertion target; only
@@ -14,19 +15,21 @@ interface Props {
   onFocus?: () => void
 }
 
-export function DynamicField({ field, value, onChange, disabled, onFocus }: Props) {
+export function DynamicField({ field, value, onChange, disabled, onFocus, error }: Props) {
   const generated = useId()
   // `useId` is stable per component instance, but the field key is what the
   // aria wiring must describe. Keeping both lets a re-ordered field list keep
   // its label/control association instead of pointing at a sibling's id.
   const id = `ims-field-${generated.replace(/[^a-zA-Z0-9_-]/g, '')}-${field.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`
   const current = value ?? field.defaultValue
-  const describedBy = field.description ? `${id}-help` : undefined
+  const describedBy = [field.description ? `${id}-help` : '', error ? `${id}-error` : ''].filter(Boolean).join(' ') || undefined
   const common = {
     id,
+    'data-param-key': field.key,
     name: field.key,
     'aria-describedby': describedBy,
     'aria-required': field.required || undefined,
+    'aria-invalid': error ? true : undefined,
     disabled,
   }
   // Only free-form text can receive a library tag; select/number/boolean/size
@@ -69,6 +72,7 @@ export function DynamicField({ field, value, onChange, disabled, onFocus }: Prop
   return <div className="ims-field">
     <label className="ims-field-label" htmlFor={id}>{field.label}{field.required && <span className="ims-required" aria-label="必填">*</span>}</label>
     {control}
-    {field.description && <p className="ims-field-help" id={describedBy}>{field.description}</p>}
+    {error && <p className="ims-field-error" id={`${id}-error`} role="alert">{error}</p>}
+    {field.description && <p className="ims-field-help" id={`${id}-help`}>{field.description}</p>}
   </div>
 }

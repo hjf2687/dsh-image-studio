@@ -1,10 +1,12 @@
 import { App } from './App.tsx'
+import { ensureStylesInjected } from './styles.ts'
 import { ImageToolView, StudioNavIcon } from './ToolView.tsx'
 
 export const name = 'image-studio-client'
 export const inject = ['slots']
 
 export function apply(ctx: any): void {
+  ensureStylesInjected()
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
     id: 'image-studio',

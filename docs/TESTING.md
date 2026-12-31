@@ -39,7 +39,7 @@ $env:IMAGE_STUDIO_TEST_SOURCE=1; node --test tests/host-prompt-library.test.mjs
 
 个人预设持久化也在同一文件中覆盖：从包内 2 条基线初始化、保存新增/同名覆盖、删除既有预设、重启后从用户文件读取、并发保存与增删交错不丢数据、名称/文本/100 条上限校验，以及 `POST/DELETE /api/prompt-library/presets` 的 HTTP 契约（鉴权仍由 Connection 检查，未加载词库的旧 Handler 返回 409）。这些测试**全部使用 `os.tmpdir()` 下的临时数据根与临时 `prompt-presets.json`**，不会读写真实的 `$DSH_HOME/image-studio` 用户数据；Unix 上还会校验文件权限为 0600（Windows 不校验 mode）。
 
-同步脚本可在临时目录里被完整测试（复制、跳过 `_`/`.` 文件、预设改名、清理陈旧文件与旧版 `SOURCE.md`、dry-run 不写盘）。想核对真实源目录是否发生变化：
+同步脚本可在临时目录里被完整测试（复制、跳过 `_`/`.` 文件、预设改名、清理陈旧文件与旧版 `SOURCE.md`、默认 dry-run 不写盘、残缺源拒绝、source/target 相同或互相包含时拒绝、临时目录替换与失败回滚）。`tests/sync-prompt-library.test.mjs` 还通过注入 rename 故障验证正常回滚与回滚失败时的备份位置提示。想核对真实源目录是否发生变化：
 
 ```powershell
 node scripts/sync-prompt-library.mjs --source "D:\path\to\ComfyUI-PromptLibrary\data" --dry-run
@@ -57,13 +57,14 @@ node scripts/sync-prompt-library.mjs --source "D:\path\to\ComfyUI-PromptLibrary\
 | `tests/client-gallery-*.test.mjs` | 分页契约、请求序号、对话框焦点规则及集成约束 |
 | `tests/client-prompt-library*.test.mjs` | 全量分类与预设展示、搜索与滚动自动续载、单/多词条插入移除、词条不分正负、焦点与抽屉接线 |
 | `tests/host-prompt-library.test.mjs` | 包内快照条数与分类顺序、`{order,tags}`/裸分类解析、去重与坏文件 warnings、全量搜索/分类/分页、HTTP GET API、用户预设持久化（基线/保存/覆盖/删除/重启/并发/校验/HTTP POST+DELETE）、同步脚本（含旧版 `SOURCE.md` 清理） |
+| `tests/package-pack.test.mjs` | `npm pack --dry-run --ignore-scripts --json` 发布清单：包含 `docs/**`，并验证 README 相对链接目标均在包内 |
 | `tests/host-*.test.mjs` | Host 存储、生成、安全、运行时 |
 
 `tests/host-*.test.mjs` 通过 `IMAGE_STUDIO_TEST_SOURCE=1` 可直接导入 `src/host/index.ts`，默认导入 `lib/index.js`。
 
 ## 并行开发注意
 
-`lib/` 是构建输出（已在 `.gitignore` 中）。多个代理同时构建会互相覆盖，因此：
+`lib/` 是构建输出，当前已被 Git 跟踪；请提交最终验证后的产物，避免源码与发布包漂移。多个代理同时构建会互相覆盖，因此：
 
 - 需要验证打包时使用独立输出目录，例如 `tsdown --out-dir tmp/verify-lib`，不要写 `lib/`；
 - 不要在别人正在修改 `src/` 时跑全量 build，构建失败可能来自对方的半成品文件，而不是你的改动；

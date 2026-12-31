@@ -133,6 +133,8 @@ export function PromptLibrary({ open, id, draft, model, target, setDraft, onClos
   // Every response may only be applied while its token is still the newest one:
   // a slow search must not overwrite a newer category or a newer page.
   const sequence = useRef(createSequenceGuard()).current
+  const appliedQueryRef = useRef(appliedQuery)
+  appliedQueryRef.current = appliedQuery
   // The Host's own next offset, not the merged array length: de-duplicated pages
   // must not shift the paging cursor.
   const [nextOffset, setNextOffset] = useState(0)
@@ -271,7 +273,7 @@ export function PromptLibrary({ open, id, draft, model, target, setDraft, onClos
       // Only the preset list is refreshed from the answer; entries, categories and
       // paging stay exactly as they were, so saving mid-browse loses no place.
       const next = await savePromptPreset(name, text)
-      setPresets(current => filterPromptPresetsByQuery(replacePromptPresets(current, { presets: next }), appliedQuery))
+      setPresets(current => filterPromptPresetsByQuery(replacePromptPresets(current, { presets: next }), appliedQueryRef.current))
       // A saved name joins the known set even if the current filter hides it.
       collectPresetNames(knownPresetNames, next).add(presetNameKey(name))
       setPresetNotice(`已保存预设：${name}`)
@@ -308,7 +310,7 @@ export function PromptLibrary({ open, id, draft, model, target, setDraft, onClos
     setPresetNotice('')
     try {
       const next = await deletePromptPreset(preset.name)
-      setPresets(current => filterPromptPresetsByQuery(replacePromptPresets(current, { presets: next }), appliedQuery))
+      setPresets(current => filterPromptPresetsByQuery(replacePromptPresets(current, { presets: next }), appliedQueryRef.current))
       // A deleted name is no longer an overwrite risk.
       knownPresetNames.delete(presetNameKey(preset.name))
       setPresetNotice(`已删除预设：${preset.name}`)

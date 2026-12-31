@@ -53,9 +53,10 @@ export type PreviewUrlFactory = (file: Blob) => string | undefined
 export function createPreviewUrl(file: Blob, factory?: PreviewUrlFactory): string | undefined {
   try {
     const url = (factory ?? ((blob: Blob) => URL.createObjectURL(blob)))(file)
-    // Register whatever a caller-supplied factory returns too, so a test double
-    // and the real blob URL follow exactly the same release path.
-    if (typeof url === 'string' && url !== '') liveObjectUrls.add(url)
+    // Only object URLs have a lifetime owned by this page. Tracking a factory's
+    // non-blob sentinel would let the same Host URL enter the registry twice and
+    // make one removal revoke a URL still used by another reference.
+    if (typeof url === 'string' && isObjectUrl(url) && !liveObjectUrls.has(url)) liveObjectUrls.add(url)
     return url
   } catch {
     return undefined

@@ -49,7 +49,8 @@ export interface ToolDefinition {
 export interface WebRoute {
   kind: 'exact' | 'prefix'
   path: string
-  handler(req: IncomingMessage, res: ServerResponse): void | Promise<void>
+  /** DSH 0.3 passes the admitted Peer as the third argument (absent for anonymous routes). */
+  handler(req: IncomingMessage, res: ServerResponse, peer?: unknown): void | Promise<void>
 }
 
 /** Request facts DSH Connection uses to apply its Host/Origin and browser-session checks. */
@@ -63,9 +64,18 @@ export type ConnectionRequestRejection = 401 | 403 | undefined
 /**
  * DSH's Connection service, read through an optional capability: a Host without it
  * keeps the previous unauthenticated behavior rather than failing to load.
+ *
+ * DSH 0.3 renamed the fence: routes registered through `webServer.register` are now
+ * authenticated by the Host itself (the default policy is `required`) and the handler
+ * receives the admitted Peer as its third argument, so this plugin no longer gates the
+ * route by hand there. Older Hosts instead exposed `requestRejection()` for a plugin to
+ * check a bare anonymous route. Both shapes are accepted so one build runs on either Host.
  */
 export interface ConnectionService {
-  requestRejection(request: ConnectionTrustRequest): ConnectionRequestRejection
+  /** Legacy Host gate (DSH before 0.3): a rejection status, or undefined when admitted. */
+  requestRejection?(request: ConnectionTrustRequest): ConnectionRequestRejection
+  /** Newer Host admission, present for completeness; DSH performs the check itself. */
+  admit?(request: ConnectionTrustRequest): { peer?: unknown } | { rejection: 401 | 403 | 503 }
 }
 
 /**

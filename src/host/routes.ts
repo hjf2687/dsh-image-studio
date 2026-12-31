@@ -118,30 +118,35 @@ export const STATE_MAX_GALLERY_LIMIT = 1_000_000
 export function createHttpHandler(store: Store, generator: ImageGenerator, connection?: ConnectionService | ConnectionResolver, library?: PromptLibrary) {
   const promptLibrary = library ?? PromptLibrary.empty('Prompt library snapshot was not loaded for this HTTP handler.')
   const resolveConnection = typeof connection === 'function' ? connection : () => connection
-  return async function handleImageStudio(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  // The plugin owns a bare webServer route. On DSH 0.3 the Host authenticates every
+  // registered route before calling this handler (the default policy is `required`) and
+  // hands the admitted Peer over as the third argument: it applies the same Host/Origin
+  // fence and browser-session credential check as DSH's own /api. A request that reaches
+  // us with a Peer therefore already passed, so the manual fence below only runs for
+  // older Hosts that registered a bare anonymous route and exposed Connection's
+  // `requestRejection`. Without either signal there is no way to tell an authenticated
+  // browser session apart, so the HTTP API fails closed; the in-process tools stay usable.
+  return async function handleImageStudio(req: IncomingMessage, res: ServerResponse, peer?: unknown): Promise<void> {
     try {
-      // The plugin owns a bare webServer route, which DSH does not authenticate on its own.
-      // Reuse Connection's Host/Origin fence and browser-session check so an unauthenticated
-      // caller cannot reach paid generation or rewrite provider endpoints, as DSH's own /api does.
-      // Without Connection there is no way to tell an authenticated browser session apart, so
-      // the HTTP API fails closed; the in-process tools remain fully usable.
-      // Resolved per request: DSH activates plugins concurrently, so Connection may still be
-      // absent while this plugin finishes activating on a cold start.
-      const gate = resolveConnection()
-      if (gate === undefined) {
-        json(res, 503, {
-          ok: false,
-          error: {
-            code: 'HTTP_AUTH_UNAVAILABLE',
-            message: 'Image Studio HTTP API is disabled because this Host does not provide the Connection authentication service. The image generation tools remain available.',
-          },
-        })
-        return
-      }
-      const rejection = gate.requestRejection({ headers: req.headers })
-      if (rejection !== undefined) {
-        json(res, rejection, { ok: false, error: { code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', message: rejection === 401 ? 'Authentication is required.' : 'This request is not allowed from its origin.' } })
-        return
+      if (peer === undefined) {
+        // Resolved per request: DSH activates plugins concurrently, so Connection may still
+        // be absent while this plugin finishes activating on a cold start.
+        const gate = resolveConnection()
+        if (gate === undefined || typeof gate.requestRejection !== 'function') {
+          json(res, 503, {
+            ok: false,
+            error: {
+              code: 'HTTP_AUTH_UNAVAILABLE',
+              message: 'Image Studio HTTP API is disabled because this Host does not provide the Connection authentication service. The image generation tools remain available.',
+            },
+          })
+          return
+        }
+        const rejection = gate.requestRejection({ headers: req.headers })
+        if (rejection !== undefined) {
+          json(res, rejection, { ok: false, error: { code: rejection === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', message: rejection === 401 ? 'Authentication is required.' : 'This request is not allowed from its origin.' } })
+          return
+        }
       }
       const url = new URL(req.url ?? '/', 'http://image-studio.local')
       const pathname = url.pathname
@@ -275,6 +280,27 @@ export function createHttpHandler(store: Store, generator: ImageGenerator, conne
           const deleteFile = booleanOption(body.deleteFile ?? body.file ?? queryValue, true, 'deleteFile')
           success(res, await store.deleteImage(id, deleteFile))
         } else method(req, 'GET')
+        return
+      }
+      if (route.startsWith('/media-thumbnail/')) {
+        method(req, 'GET')
+        const rawName = route.slice('/media-thumbnail/'.length)
+        invariant(rawName && !rawName.includes('/'), 'INVALID_FILE_NAME', 'Only one indexed filename is allowed.', 403)
+        const thumbnail = await store.readThumbnail(decodeSegment(rawName))
+        if (thumbnail === undefined) {
+          const { record, data } = await store.readMedia(decodeSegment(rawName))
+          res.writeHead(200, {
+            'content-type': record.mediaType, 'content-length': data.byteLength,
+            'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff',
+          })
+          res.end(Buffer.from(data.buffer, data.byteOffset, data.byteLength))
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'image/jpeg', 'content-length': thumbnail.data.byteLength,
+          'cache-control': 'private, max-age=31536000, immutable', 'x-content-type-options': 'nosniff',
+        })
+        res.end(Buffer.from(thumbnail.data.buffer, thumbnail.data.byteOffset, thumbnail.data.byteLength))
         return
       }
       if (route.startsWith('/media/')) {

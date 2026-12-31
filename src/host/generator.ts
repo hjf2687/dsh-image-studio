@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import type {
   GenerateRequest,
   GenerationResult,
@@ -40,6 +41,7 @@ import {
 } from './template.ts'
 
 const DEFAULT_TIMEOUT_MS = 120_000
+const MAX_PROVIDER_REDIRECTS = 5
 const MAX_REFERENCES = 20
 const DEFAULT_MULTI_REFERENCES = 16
 
@@ -171,28 +173,61 @@ function diagnostic(bytes: Uint8Array, provider: ProviderConfig): string {
 }
 
 async function readLimited(response: Response, maximum: number): Promise<Uint8Array> {
-  const declared = Number(response.headers.get('content-length'))
+  const rawDeclared = response.headers.get('content-length')
+  const declared = rawDeclared === null || rawDeclared.trim() === '' ? NaN : Number(rawDeclared)
   if (Number.isFinite(declared) && declared > maximum) {
+    // Cancel without awaiting a producer that may never settle.
+    const body = response.body
+    if (body) {
+      try { void Promise.resolve(body.cancel()).catch(() => undefined) } catch { /* Some implementations throw synchronously. */ }
+    }
     throw new StudioError('RESPONSE_TOO_LARGE', `Provider response exceeds the ${maximum}-byte limit.`, 413)
   }
   if (!response.body) return new Uint8Array()
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    total += value.byteLength
-    if (total > maximum) {
-      await reader.cancel().catch(() => undefined)
-      throw new StudioError('RESPONSE_TOO_LARGE', `Provider response exceeds the ${maximum}-byte limit.`, 413)
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maximum) {
+        await reader.cancel().catch(() => undefined)
+        throw new StudioError('RESPONSE_TOO_LARGE', `Provider response exceeds the ${maximum}-byte limit.`, 413)
+      }
+      chunks.push(value)
     }
-    chunks.push(value)
+  } finally {
+    reader.releaseLock()
   }
   const result = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength }
   return result
+}
+
+function redirectedRequest(init: RequestInit, from: URL, to: URL, status: number): RequestInit {
+  const sameOrigin = from.origin === to.origin
+  const headers = new Headers(init.headers)
+  if (!sameOrigin) {
+    // Provider credentials live in configured headers (and may use any custom name), so a
+    // cross-origin hop is allowlisted rather than trying to enumerate every auth header.
+    for (const name of [...headers.keys()]) {
+      if (name.toLowerCase() !== 'accept' && name.toLowerCase() !== 'content-type') headers.delete(name)
+    }
+  }
+  const method = (init.method ?? 'GET').toUpperCase()
+  const rewriteToGet = status === 303 && method !== 'GET' && method !== 'HEAD'
+    || (status === 301 || status === 302) && method === 'POST'
+  const next: RequestInit = { ...init, headers }
+  if (rewriteToGet) {
+    next.method = 'GET'
+    delete next.body
+    // A bodyless request must not advertise the discarded JSON/multipart representation.
+    headers.delete('content-type')
+  }
+  return next
 }
 
 async function fetchBytes(
@@ -213,13 +248,47 @@ async function fetchBytes(
   }
   const timer = setTimeout(() => { timedOut = true; controller.abort(new DOMException('Provider request timed out.', 'TimeoutError')) }, timeoutMs)
   try {
-    const response = await fetchImpl(url, { ...init, signal: controller.signal, redirect: 'follow' })
-    if (!response.ok) {
-      const body = await readLimited(response, 64 * 1024).catch(() => new Uint8Array())
-      const detail = diagnostic(body, provider)
-      throw new StudioError('PROVIDER_HTTP_ERROR', `Provider request failed with HTTP ${response.status}.${detail ? ` ${detail}` : ''}`, 502)
+    let currentUrl = url
+    let currentInit: RequestInit = { ...init, redirect: 'manual' }
+    for (let hop = 0; ; hop += 1) {
+      controller.signal.throwIfAborted()
+      const response = await fetchImpl(currentUrl, { ...currentInit, signal: controller.signal, redirect: 'manual' })
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const location = response.headers.get('location')
+        await response.body?.cancel().catch(() => undefined)
+        if (location === null) {
+          throw new StudioError('PROVIDER_HTTP_ERROR', `Provider request failed with HTTP ${response.status}.`, 502)
+        }
+        if (hop >= MAX_PROVIDER_REDIRECTS) {
+          throw new StudioError('PROVIDER_REDIRECT_LIMIT', `Provider request exceeded ${MAX_PROVIDER_REDIRECTS} redirects.`, 502)
+        }
+        let next: URL
+        try { next = new URL(location, currentUrl) } catch {
+          throw new StudioError('INVALID_PROVIDER_RESPONSE', 'Provider redirected to an invalid URL.', 422)
+        }
+        if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+          throw new StudioError('INVALID_PROVIDER_RESPONSE', 'Provider redirect must use HTTP or HTTPS.', 422)
+        }
+        if (next.username || next.password) {
+          throw new StudioError('INVALID_PROVIDER_RESPONSE', 'Provider redirect cannot embed credentials.', 422)
+        }
+        // Response-controlled cross-origin redirects are an SSRF primitive. Unlike the
+        // configured endpoint, Location is not a trusted operator decision: refuse the hop
+        // rather than trying to pin the Host's fetch connection to a second DNS validation.
+        // This also prevents 307/308 from forwarding prompts, reference bytes and bodies.
+        invariant(next.origin === currentUrl.origin, 'CROSS_ORIGIN_REDIRECT',
+          'Provider redirected to a different origin; the request was refused to protect credentials and request data.', 422)
+        currentInit = redirectedRequest(currentInit, currentUrl, next, response.status)
+        currentUrl = next
+        continue
+      }
+      if (!response.ok) {
+        const body = await readLimited(response, 64 * 1024).catch(() => new Uint8Array())
+        const detail = diagnostic(body, provider)
+        throw new StudioError('PROVIDER_HTTP_ERROR', `Provider request failed with HTTP ${response.status}.${detail ? ` ${detail}` : ''}`, 502)
+      }
+      return { bytes: await readLimited(response, maximum), contentType: response.headers.get('content-type') ?? '' }
     }
-    return { bytes: await readLimited(response, maximum), contentType: response.headers.get('content-type') ?? '' }
   } catch (error) {
     if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was cancelled.', 'AbortError')
     if (timedOut) throw new StudioError('UPSTREAM_TIMEOUT', `Provider request exceeded ${timeoutMs} ms.`, 408, { cause: error })
@@ -320,6 +389,29 @@ function formBody(fields: Record<string, unknown>, model: ModelConfig, reference
   return form
 }
 
+function safeJobId(value: unknown): string | number | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  }
+  if (typeof value !== 'string' || value.length === 0 || value.length > 512) return undefined
+  // Task ids are opaque scalars, never URLs or path fragments. Reject traversal, controls,
+  // absolute URLs and query/fragment delimiters before they reach a URL template.
+  return /^[A-Za-z0-9][A-Za-z0-9._~-]*$/.test(value) && !value.includes('..') ? value : undefined
+}
+
+function renderPollingUrl(provider: ProviderConfig, template: string, variables: TemplateVariables): URL {
+  const rendered = renderTemplateString(template, variables)
+  invariant(typeof rendered === 'string' && rendered.length > 0, 'INVALID_MODEL', 'polling.pollUrl did not render to a URL.', 500)
+  const url = endpointUrl(provider, rendered)
+  // Polling is a provider operation, not an open redirect. A response-controlled jobId must
+  // never move the request (and its credentials) to another origin.
+  const base = new URL(provider.baseUrl)
+  invariant(url.origin === base.origin, 'INVALID_MODEL',
+    'Asynchronous polling URL must stay on the configured provider origin.', 422)
+  invariant(!url.username && !url.password, 'INVALID_MODEL', 'Polling URL cannot contain credentials.', 500)
+  return url
+}
+
 function statusIs(value: unknown, accepted: string[]): boolean {
   return accepted.some(item => item.toLocaleLowerCase() === String(value ?? '').toLocaleLowerCase())
 }
@@ -355,32 +447,40 @@ export class ImageGenerator {
     const provider = settings.providers.find(item => item.id === model.providerId)
     invariant(provider && provider.enabled, 'PROVIDER_NOT_FOUND', 'The selected enabled provider was not found.', 404)
     if (request.source === 'chat') invariant(this.attachments, 'ATTACHMENTS_UNAVAILABLE', 'DSH attachment storage is unavailable.', 503)
-    // Validate first: a request that cannot run should report its own error instead of asking
-    // the user to confirm something that would immediately fail.
     const params = validateParams(model, request.params)
+    const referenceLimit = model.reference.maxImages ?? (model.reference.multiple === true ? DEFAULT_MULTI_REFERENCES : 1)
+    invariant((request.references ?? []).length <= referenceLimit, 'TOO_MANY_REFERENCES',
+      `At most ${referenceLimit} logical reference(s) are allowed before expanding message images.`)
+    const references = await this.resolveReferences(request.references ?? [], request.source, options.session, options.signal, referenceLimit)
+    if (references.length && model.reference.mode === 'none') throw new StudioError('REFERENCES_UNSUPPORTED', 'This model does not accept reference images.')
+    if (references.length && model.reference.mode === 'multipart' && model.method === 'GET') {
+      throw new StudioError('INVALID_MODEL', 'Multipart references cannot be used with GET.', 500)
+    }
+    // Validate the final configuration version immediately before any paid request. Settings
+    // changes while references were being read invalidate the snapshot, even on the studio path.
+    this.assertSettingsRevision(revision)
+    // Fail an invalid polling target before the create request can incur a charge.
+    if (model.polling) renderPollingUrl(provider, model.polling.pollUrl, { model: model.remoteName, prompt: request.prompt, params, jobId: 'preflight' })
     // The `always` policy guards only the AI tool path: a human using the Web studio already
     // performed the confirmation by pressing Generate, so the studio must never be blocked by
     // a token challenge it cannot answer.
     if (settings.autonomy === 'always' && this.confirmations && request.source === 'chat') {
-      // Fingerprint the resolved request, not the raw arguments: the token is bound to the
-      // model that was actually selected (including a default-model fallback), the parameters
-      // after defaults/validation, and the configuration version, so switching the default
-      // model or editing config between challenge and confirmation invalidates the token.
       const fingerprint = requestFingerprint(request, {
-        modelId: model.id,
-        providerId: provider.id,
-        params,
-        configVersion: revision,
+        modelId: model.id, providerId: provider.id, params, configVersion: revision, resolvedReferences: references,
       })
       const sessionId = request.sessionId ?? options.session?.id
       if (request.confirmationToken === undefined) {
         const { token, expiresAt } = this.confirmations.issue({
           fingerprint, ...sessionId !== undefined ? { sessionId } : {},
         })
+        const referenceSummary = references.length
+          ? references.map(reference => `${reference.label} (sha256:${createHash('sha256').update(reference.data).digest('hex').slice(0, 12)})`).join('; ')
+          : 'none'
         throw new StudioError(
           'CONFIRMATION_REQUIRED',
           `The "always" confirmation policy is active: no image was generated and no provider was called. `
           + `Show the user the exact prompt, model, parameters and references, and ask for explicit approval. `
+          + `Resolved references: ${referenceSummary}. `
           + `Only after they clearly agree, call again with the identical arguments plus confirmationToken `
           + `"${token}". The token is single-use and expires at ${new Date(expiresAt).toISOString()}.`,
           409,
@@ -388,44 +488,54 @@ export class ImageGenerator {
       }
       this.confirmations.consume({ token: request.confirmationToken, fingerprint, ...sessionId !== undefined ? { sessionId } : {} })
     }
-    const references = await this.resolveReferences(request.references ?? [], request.source, options.session, options.signal)
-    const referenceLimit = model.reference.maxImages ?? (model.reference.multiple === true ? DEFAULT_MULTI_REFERENCES : 1)
-    invariant(references.length <= referenceLimit, 'TOO_MANY_REFERENCES', `This model accepts at most ${referenceLimit} reference image(s).`)
-    if (references.length && model.reference.mode === 'none') throw new StudioError('REFERENCES_UNSUPPORTED', 'This model does not accept reference images.')
-    if (references.length && model.reference.mode === 'multipart' && model.method === 'GET') {
-      throw new StudioError('INVALID_MODEL', 'Multipart references cannot be used with GET.', 500)
-    }
     const candidates = await this.requestImages(provider, model, request.prompt, params, references, options.signal)
     invariant(candidates.length > 0 && candidates.length <= MAX_IMAGES_PER_RESPONSE,
       'INVALID_PROVIDER_RESPONSE', 'Provider returned no usable images.', 422)
-    const negativeField = model.fields.find(field => field.key === 'negativePrompt' || field.apiName === 'negative_prompt')
-    const negativeValue = negativeField ? params[negativeField.key] : undefined
-    const result: GenerationResult = { images: [], modelId: model.id, modelName: model.name, providerName: provider.name }
+    // Validate every candidate before publishing any of them. A malformed second image must
+    // not leave a paid first image hidden behind an overall failure response.
+    const prepared: Array<{ data: Uint8Array; mediaType: ImageAttachmentRef['mediaType'] }> = []
     for (const candidate of candidates) {
       options.signal?.throwIfAborted()
       const data = await this.materialize(candidate, provider, options.signal)
       const info = detectImage(data, this.maxImageBytes)
-      const record = await this.store.saveImage({
-        data,
-        prompt: request.prompt,
-        ...typeof negativeValue === 'string' ? { negativePrompt: negativeValue } : {},
-        provider,
-        model,
-        params,
-        source: request.source,
-        sessionId: request.sessionId ?? options.session?.id,
-        references: references.map(reference => ({
-          type: reference.label.split(':', 1)[0] || 'reference', label: reference.label,
-          ...reference.role ? { role: reference.role } : {},
-        })),
-      })
+      prepared.push({ data, mediaType: info.mediaType })
+    }
+    const negativeField = model.fields.find(field => field.key === 'negativePrompt' || field.apiName === 'negative_prompt')
+    const negativeValue = negativeField ? params[negativeField.key] : undefined
+    const result: GenerationResult = { images: [], modelId: model.id, modelName: model.name, providerName: provider.name }
+    const common = {
+      prompt: request.prompt,
+      ...typeof negativeValue === 'string' ? { negativePrompt: negativeValue } : {},
+      provider, model, params, source: request.source,
+      sessionId: request.sessionId ?? options.session?.id,
+      references: references.map(reference => ({
+        type: reference.label.split(':', 1)[0] || 'reference', label: reference.label,
+        ...reference.role ? { role: reference.role } : {},
+      })),
+    }
+    const records = await this.store.saveImages(prepared.map(item => ({ ...item, ...common })))
+    for (const [index, { data, mediaType }] of prepared.entries()) {
+      const record = records[index]!
       let attachment: ImageAttachmentRef | undefined
       if (request.source === 'chat') {
-        attachment = await this.attachments!.saveImage({ data, mediaType: info.mediaType, name: record.fileName })
+        try {
+          attachment = await this.attachments!.saveImage({ data, mediaType, name: record.fileName })
+        } catch (error) {
+          // The gallery batch is already committed and visible. Never report a bare failure
+          // that hides paid images: the user can find them in the gallery before retrying.
+          throw new StudioError('ATTACHMENT_SAVE_FAILED',
+            'The image(s) were generated and saved to the gallery, but saving the chat attachment failed. Check the gallery before retrying.',
+            502, { cause: error })
+        }
       }
       result.images.push({ record, ...attachment ? { attachment } : {} })
     }
     return result
+  }
+
+  private assertSettingsRevision(expected: number): void {
+    invariant(this.store.getSettingsRevision() === expected, 'CONFIGURATION_CHANGED',
+      'Image Studio settings changed while this request was being prepared. No provider was called; confirm the updated configuration again.', 409)
   }
 
   private async resolveReferences(
@@ -433,15 +543,23 @@ export class ImageGenerator {
     source: 'chat' | 'studio',
     session: SessionHandle | undefined,
     signal: AbortSignal | undefined,
+    limit: number,
   ): Promise<ResolvedReference[]> {
     const resolved: ResolvedReference[] = []
     let totalBytes = 0
     for (const reference of references) {
       signal?.throwIfAborted()
       if (reference.type === 'gallery') {
-        const { record, data } = await this.store.readGalleryReference(reference.id)
-        resolved.push({ data, mediaType: record.mediaType, name: record.fileName, label: `gallery:${reference.id}`, ...reference.role ? { role: reference.role } : {} })
-        totalBytes += data.byteLength
+        const record = this.store.getGalleryImage(reference.id)
+        const declaredBytes = record.bytes ?? 0
+        invariant(declaredBytes > 0 && declaredBytes <= this.maxImageBytes, 'IMAGE_TOO_LARGE',
+          'The gallery reference exceeds the per-image byte limit.', 413)
+        totalBytes += declaredBytes
+        invariant(totalBytes <= MAX_RESPONSE_BYTES, 'REFERENCES_TOO_LARGE', 'Reference images exceed the aggregate byte limit.', 413)
+        const { record: current, data } = await this.store.readGalleryReference(reference.id)
+        invariant(current.fileName === record.fileName && data.byteLength === declaredBytes,
+          'GALLERY_REFERENCE_CHANGED', 'The gallery reference changed while it was being read.', 409)
+        resolved.push({ data, mediaType: current.mediaType, name: current.fileName, label: `gallery:${reference.id}`, ...reference.role ? { role: reference.role } : {} })
       } else if (reference.type === 'upload') {
         invariant(source === 'studio', 'UPLOAD_NOT_ALLOWED_FOR_AI', 'Upload references are restricted to manual HTTP generation.', 403)
         const decoded = reference.data.startsWith('data:')
@@ -450,22 +568,26 @@ export class ImageGenerator {
         const info = detectImage(decoded.data, this.maxImageBytes)
         invariant(reference.mediaType === info.mediaType && (!decoded.declaredType || decoded.declaredType === info.mediaType),
           'IMAGE_TYPE_MISMATCH', 'Uploaded mediaType does not match the actual image signature.', 422)
-        resolved.push({ data: decoded.data, mediaType: info.mediaType, name: reference.name, label: `upload:${reference.name}`, ...reference.role ? { role: reference.role } : {} })
         totalBytes += decoded.data.byteLength
+        invariant(totalBytes <= MAX_RESPONSE_BYTES, 'REFERENCES_TOO_LARGE', 'Reference images exceed the aggregate byte limit.', 413)
+        resolved.push({ data: decoded.data, mediaType: info.mediaType, name: reference.name, label: `upload:${reference.name}`, ...reference.role ? { role: reference.role } : {} })
       } else {
         invariant(source === 'chat' && session && this.attachments, 'SESSION_UNAVAILABLE', 'Session references require an active DSH agent session.', 409)
-        const selected = await readSessionImages(session, this.attachments, reference, signal)
+        const selected = await readSessionImages(session, this.attachments, reference, signal, { maxImages: limit, maxBytes: MAX_RESPONSE_BYTES, maxImageBytes: this.maxImageBytes })
         for (const { entry, data } of selected) {
+          signal?.throwIfAborted()
+          invariant(resolved.length < limit, 'TOO_MANY_REFERENCES',
+            `Expanded session references exceed this model's ${limit}-image limit.`, 413)
           const info = detectImage(data, this.maxImageBytes)
+          totalBytes += data.byteLength
+          invariant(totalBytes <= MAX_RESPONSE_BYTES, 'REFERENCES_TOO_LARGE', 'Reference images exceed the aggregate byte limit.', 413)
           resolved.push({
             data, mediaType: info.mediaType, name: entry.attachment.name ?? `${entry.info.attachmentId}.png`,
             label: `${reference.type}:${entry.info.messageId}:${entry.info.attachmentId}`,
             ...reference.role ? { role: reference.role } : {},
           })
-          totalBytes += data.byteLength
         }
       }
-      invariant(totalBytes <= MAX_RESPONSE_BYTES, 'REFERENCES_TOO_LARGE', 'Reference images exceed the aggregate byte limit.', 413)
     }
     return resolved
   }
@@ -555,16 +677,14 @@ export class ImageGenerator {
       if (statusIs(status, polling.failureValues)) {
         throw new StudioError('PROVIDER_JOB_FAILED', `Provider reported asynchronous generation failure (${String(status)}).`, 422)
       }
-      const discovered = getDataPath(payload, polling.jobIdPath)
-      if ((typeof discovered === 'string' && discovered) || typeof discovered === 'number') rememberedJobId = discovered
+      const discovered = safeJobId(getDataPath(payload, polling.jobIdPath))
+      if (discovered !== undefined) rememberedJobId = discovered
       const jobId = rememberedJobId
       invariant(jobId !== undefined,
-        'INVALID_PROVIDER_RESPONSE', 'Asynchronous response did not contain a usable job id.', 422)
+        'INVALID_PROVIDER_RESPONSE', 'Asynchronous response did not contain a safe job id (use an opaque scalar, not a URL or path).', 422)
       if (Date.now() >= deadline) throw new StudioError('POLL_TIMEOUT', `Asynchronous image generation exceeded ${maximum} ms.`, 408)
       await sleep(Math.min(polling.intervalMs ?? 1000, Math.max(0, deadline - Date.now())), signal)
-      const rendered = renderTemplateString(polling.pollUrl, { ...variables, jobId })
-      invariant(typeof rendered === 'string' && rendered.length > 0, 'INVALID_MODEL', 'polling.pollUrl did not render to a URL.', 500)
-      const url = endpointUrl(provider, rendered)
+      const url = renderPollingUrl(provider, polling.pollUrl, { ...variables, jobId })
       const headers: Record<string, string> = {}
       applyAuthentication(provider, url, headers)
       const response = await fetchBytes(this.fetchImpl, url, { method: 'GET', headers }, provider, signal, MAX_RESPONSE_BYTES)

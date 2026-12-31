@@ -1,6 +1,6 @@
 {
-  "name": "dsh-image-studio",
-  "version": "0.1.0",
+  "name": "@hjf2687/dsh-image-studio",
+  "version": "0.2.0",
   "description": "Model-driven AI image generation studio for DeepSeek Harness.",
   "license": "MIT",
   "author": "hjf2687",
@@ -9,6 +9,10 @@
     "url": "git+https://github.com/hjf2687/dsh-image-studio.git"
   },
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "packageManager": "pnpm@11.9.0",
   "main": "./lib/index.js",
   "exports": {
     ".": "./lib/index.js",
@@ -26,6 +30,7 @@
     "icon.svg",
     "prompt-library/**",
     "scripts/**",
+    "docs/**",
     "README.md"
   ],
   "scripts": {
@@ -35,14 +40,15 @@
     "test:settings": "node --test tests/client-settings.test.mjs",
     "test:prompt-library": "node --test tests/host-prompt-library.test.mjs",
     "sync:prompt-library": "node scripts/sync-prompt-library.mjs",
+    "prepack": "pnpm run verify",
     "verify": "pnpm run typecheck && pnpm run build && pnpm test"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "*",
-    "react": ">=19"
+    "@deepseek-ai/cordis": "~4.1.0",
+    "react": ">=19 <20"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/cordis": "~4.1.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
@@ -58,5 +64,8 @@
       "platform": "web"
     }
   },
-  "icon": "./icon.svg"
+  "icon": "./icon.svg",
+  "dependencies": {
+    "sharp": "^0.35.6"
+  }
 }

@@ -35,6 +35,7 @@ test('focusable selector skips disabled and hidden controls', () => {
   assert.match(FOCUSABLE_SELECTOR, /button:not\(\[disabled\]\)/)
   assert.match(FOCUSABLE_SELECTOR, /input:not\(\[disabled\]\)/)
   assert.match(FOCUSABLE_SELECTOR, /a\[href\]/)
+  assert.match(FOCUSABLE_SELECTOR, /video\[controls\]/)
   assert.doesNotMatch(FOCUSABLE_SELECTOR, /\*/)
 })
 

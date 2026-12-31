@@ -41,7 +41,7 @@ test('gallery and the create picker both page through /gallery', () => {
   assert.doesNotMatch(create, /state\.gallery\.length/)
   // Model filtering must send the real model id, not the display name.
   assert.match(gallery, /modelId/)
-  assert.match(create, /modelId: sameModel \? draft\.modelId : undefined/)
+  assert.match(create, /modelId: sameModel \? modelId : undefined/)
 })
 
 test('stale responses are discarded with a request sequence, never an AbortController', () => {

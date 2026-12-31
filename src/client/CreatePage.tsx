@@ -3,7 +3,11 @@ import type { Dispatch, SetStateAction } from 'react'
 import { api, fetchGalleryPage, jsonInit } from './api.ts'
 import { DynamicField } from './DynamicField.tsx'
 import { Icon } from './icons.tsx'
+import { ModalLayer } from './ModalLayer.tsx'
 import { PromptLibrary } from './PromptLibrary.tsx'
+import { createDraftDirty } from './navigation.ts'
+import { asStudioError, galleryMediaDisplay, galleryMediaKind, galleryMediaStyle, STUDIO_ERROR_TITLES, studioError, studioErrorOf } from './media.ts'
+import type { StudioError } from './media.ts'
 import type { CreateDraft, ClientReference, CreateSession, DraftEpoch, ReuseIntent } from './App.tsx'
 import {
   createSequenceGuard, pageCount,
@@ -13,7 +17,7 @@ import { useDialogFocus } from './gallery-dialog-focus.ts'
 import {
   addReference, defaultsForModel, missingRequiredFields,
   referenceCapacity, referenceKey, referenceLimitText, referencedGalleryIds, resolveModel, sanitizeReferences,
-  supportsReferences, validateReferenceDraft,
+  supportsReferences, validateModelParams, validateReferenceDraft,
 } from './create-reuse.ts'
 import {
   createUploadTracker, releaseDroppedReferences, uploadReferences,
@@ -38,6 +42,7 @@ interface Props {
   setSession: Dispatch<SetStateAction<CreateSession>>
   /** Announce a finished generation, even when the user is on another tab. */
   onFinished?: (count: number) => void
+  onNavigationStateChange: (state: { dirty: boolean; generating: boolean }) => void
 }
 
 const PICKER_PAGE_SIZE = 24
@@ -50,8 +55,9 @@ function ReferenceChip({ reference, onChange, onRemove, disabled }: { reference:
   </div>
 }
 
-function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
+function GalleryPicker({ draft, modelId, capacity, active, onPick, onClose }: {
   draft: CreateDraft
+  modelId: string | undefined
   capacity: number
   active: boolean
   onPick: (image: GalleryImage) => void
@@ -68,7 +74,7 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
   const closeButton = useRef<HTMLButtonElement>(null)
   const sequence = useRef(createSequenceGuard()).current
   const used = useMemo(() => referencedGalleryIds(draft.references), [draft.references])
-  useDialogFocus(true, dialog, onClose, { initialFocus: closeButton, visible: active })
+  useDialogFocus(true, dialog, onClose, { initialFocus: closeButton, visible: active, nativeModal: true })
 
   useEffect(() => {
     const timer = window.setTimeout(() => setAppliedQuery(query.trim()), 220)
@@ -83,7 +89,7 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
         query: search,
         // The picker asks the Host for one model page instead of filtering a
         // full in-memory gallery, which no longer exists on the client.
-        modelId: sameModel ? draft.modelId : undefined,
+        modelId: sameModel ? modelId : undefined,
         offset: nextOffset,
         limit: PICKER_PAGE_SIZE,
       })
@@ -96,7 +102,7 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
     } finally {
       if (sequence.isLatest(token)) setLoading(false)
     }
-  }, [draft.modelId, sequence])
+  }, [modelId, sequence])
 
   useEffect(() => { void load(offset, appliedQuery, onlySameModel) }, [load, offset, appliedQuery, onlySameModel])
 
@@ -105,9 +111,9 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
   const pages = pageCount(total, page?.limit ?? PICKER_PAGE_SIZE)
   const currentPage = Math.floor(offset / (page?.limit ?? PICKER_PAGE_SIZE)) + 1
   const full = draft.references.length >= capacity
-
-  return <div className="ims-modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
-    <section ref={dialog} className="ims-modal ims-gallery-picker" role="dialog" aria-modal="true" aria-labelledby="ims-picker-title" aria-describedby="ims-picker-hint">
+  if (!active) return null
+  return <ModalLayer><div className="ims-modal-backdrop" onMouseDown={event => event.target === event.currentTarget && onClose()}>
+    <section ref={dialog} tabIndex={-1} className="ims-modal ims-gallery-picker" role="dialog" aria-modal="true" aria-labelledby="ims-picker-title" aria-describedby="ims-picker-hint">
       <header><div><h2 id="ims-picker-title">选择画廊图片</h2><p id="ims-picker-hint">已选 {draft.references.length} / {capacity}，选择后会加入本次创作的参考图。</p></div><button ref={closeButton} className="ims-icon-button" data-autofocus onClick={onClose} aria-label="关闭并返回创作"><Icon name="close" /></button></header>
       <div className="ims-gallery-toolbar ims-picker-toolbar">
         <label className="ims-search"><Icon name="search" /><input aria-label="搜索画廊图片" value={query} onChange={event => { setQuery(event.target.value); setOffset(0) }} placeholder="搜索提示词或文件名" /></label>
@@ -120,7 +126,8 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
             : images.length === 0 ? <div className="ims-picker-state"><Icon name="gallery" size={26} /><span>{appliedQuery ? '没有匹配的图片' : '画廊里还没有图片'}</span></div>
               : images.map(image => {
                 const picked = used.has(image.id)
-                return <button key={image.id} aria-pressed={picked} disabled={picked || full} title={picked ? '已在参考图中' : image.prompt || image.fileName} onClick={() => onPick(image)}><img src={image.url} alt={image.prompt || image.fileName} loading="lazy" decoding="async" /><span>{image.modelName ?? '本地图片'}{picked ? ' · 已选' : ''}</span></button>
+                const media = galleryMediaDisplay(image)
+                return <button key={image.id} aria-pressed={picked} disabled={picked || full} title={picked ? '已在参考图中' : image.prompt || image.fileName} onClick={() => onPick(image)}>{galleryMediaKind(image) === 'video' ? <video src={media.src} muted playsInline preload="none" aria-label={image.prompt || image.fileName} /> : <img src={media.src} width={media.width} height={media.height} alt={image.prompt || image.fileName} loading="lazy" decoding="async" onError={event => { if (media.thumbnail && media.src !== image.url) { event.currentTarget.onerror = null; event.currentTarget.src = image.url } }} />}<span>{image.modelName ?? '本地图片'}{picked ? ' · 已选' : ''}</span></button>
               })}
       </div>
       <footer className="ims-picker-footer">
@@ -131,10 +138,10 @@ function GalleryPicker({ draft, capacity, active, onPick, onClose }: {
         </div>
       </footer>
     </section>
-  </div>
+  </div></ModalLayer>
 }
 
-export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, reuseIntent, draftEpoch, active, session, setSession, onFinished }: Props) {
+export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, reuseIntent, draftEpoch, active, session, setSession, onFinished, onNavigationStateChange }: Props) {
   const { generating, error, results, advanced } = session
   const [galleryPicker, setGalleryPicker] = useState(false)
   // The prompt-library drawer is collapsible inline content, not a modal: it
@@ -158,8 +165,10 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
   // Upload state is its own concern: a FileReader in flight blocks generation and
   // model switching, because either would leave a stale file in a new draft.
   const [uploading, setUploading] = useState(0)
-  const setGenerating = (value: boolean) => setSession(current => ({ ...current, generating: value }))
-  const setError = (value: string) => setSession(current => ({ ...current, error: value }))
+  const [paramErrors, setParamErrors] = useState<Record<string, string>>({})
+  const generatingRef = useRef(generating)
+  const setGenerating = (value: boolean) => { generatingRef.current = value; setSession(current => ({ ...current, generating: value })) }
+  const setError = (value: string | StudioError | undefined) => setSession(current => ({ ...current, error: value }))
   const setResults = (value: GalleryImage[]) => setSession(current => ({ ...current, results: value }))
   const setAdvanced = (value: boolean | ((previous: boolean) => boolean)) => setSession(current => ({
     ...current, advanced: typeof value === 'function' ? value(current.advanced) : value,
@@ -184,6 +193,9 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
   const basicFields = model?.fields.filter(field => !field.advanced) ?? []
   const advancedFields = model?.fields.filter(field => field.advanced) ?? []
   const busy = generating || uploading > 0
+  useEffect(() => {
+    onNavigationStateChange({ dirty: createDraftDirty(draft, defaultsForModel(model), model?.id), generating })
+  }, [draft, model, generating, onNavigationStateChange])
 
   // The draft model can also change without the user picking one: the previous
   // model or its provider was disabled, or the default model changed in Settings.
@@ -199,7 +211,10 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
     setDraft(current => ({ ...current, modelId: model.id, params: defaultsForModel(model), references }))
   }, [model?.id, draft.modelId, setDraft, epoch])
 
-  const updateParams = (key: string, value: ParameterValue) => setDraft(current => ({ ...current, params: { ...current.params, [key]: value } }))
+  const updateParams = (key: string, value: ParameterValue) => {
+    setParamErrors(current => { if (!(key in current)) return current; const next = { ...current }; delete next[key]; return next })
+    setDraft(current => ({ ...current, params: { ...current.params, [key]: value } }))
+  }
   const updateReferences = (references: ClientReference[], previous: readonly ClientReference[] = draftRef.current.references) => {
     releaseDroppedReferences(previous, references)
     setDraft(current => ({ ...current, references }))
@@ -220,13 +235,14 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
         isCurrent: () => epoch.is(token),
         count: () => draftRef.current.references.length,
         capacity: () => referenceCapacity(models.find(item => item.id === draftRef.current.modelId) ?? model),
-        onError: message => setError(message),
+        onError: message => setError(studioError('upload', message)),
         onReference: reference => {
           // Apply against the live draft so two finished reads cannot both pass
           // the capacity check. When this returns false the batch runner revokes
           // the rejected preview, so it must not be released twice here.
           const added = addReference(models.find(item => item.id === draftRef.current.modelId) ?? model, draftRef.current.references, reference)
-          if (added.error) { setError(added.error); return false }
+          if (added.error) { setError(studioError('upload', added.error)); return false }
+          if (!added.added) return false
           draftRef.current = { ...draftRef.current, references: added.references }
           setDraft(current => ({ ...current, references: added.references }))
           return true
@@ -245,30 +261,42 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
     // Read the live draft: a reference may have been added by a `setDraft` that has
     // not been committed to this render's props yet.
     const live = draftRef.current
-    if (!model || !live.prompt.trim() || generating) return
+    if (!model || !live.prompt.trim() || generatingRef.current) return
     // A pending upload would add a reference after the request snapshot.
-    if (uploads.busy()) { setError('参考图片还在读取，请稍候再生成'); return }
+    if (uploads.busy()) { setError(studioError('upload', '参考图片还在读取，请稍候再生成')); return }
+    const issues = validateModelParams(model, live.params)
+    if (issues.length > 0) {
+      const errors = Object.fromEntries(issues.map(issue => [issue.key, issue.message]))
+      setParamErrors(errors)
+      setError(studioError('validation', issues[0]!.message))
+      if (model.fields.find(field => field.key === issues[0]!.key)?.advanced) setAdvanced(true)
+      requestAnimationFrame(() => requestAnimationFrame(() => Array.from(document.querySelectorAll<HTMLElement>('[data-param-key]')).find(node => node.dataset.paramKey === issues[0]!.key)?.focus()))
+      return
+    }
+    setParamErrors({})
     const missing = missingRequiredFields(model, live.params)
-    if (missing.length > 0) { setError(`请填写必填参数“${missing[0]}”`); return }
+    if (missing.length > 0) { setError(studioError('validation', `请填写必填参数“${missing[0]}”`)); return }
     const referenceError = validateReferenceDraft(model, live.references)
-    if (referenceError) { setError(referenceError); return }
+    if (referenceError) { setError(studioError('validation', referenceError)); return }
+    generatingRef.current = true
     setGenerating(true); setError('')
     try {
       const params = Object.fromEntries(Object.entries(live.params).filter(([, value]) => value !== ''))
       const payload: GenerateRequest = { modelId: model.id, prompt: live.prompt.trim(), params, references: live.references.map(item => item.input), source: 'studio' }
       const result = await api<GenerationResult>('/generate', jsonInit('POST', payload))
       setResults(result.images.map(image => image.record))
-      // Refresh the shared state so the gallery tab already has the new image even if the
-      // user switched away while this request was in flight.
-      await onGenerated()
       onFinished?.(result.images.length)
-    } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)) }
-    finally { setGenerating(false) }
+      // Generation has already succeeded. A failed state refresh must not turn the
+      // paid result into a generation error; the gallery will refresh on entry.
+      try { await onGenerated() } catch { /* Results remain visible. */ }
+    } catch (reason) { setError(asStudioError(reason)) }
+    finally { generatingRef.current = false; setGenerating(false) }
   }
 
   const chooseModel = (next: ModelConfig | undefined) => {
     if (uploads.busy()) return
     epoch.bump()
+    setParamErrors({})
     // Switching to a model without reference support drops every reference; the
     // dropped upload previews must be revoked here, not leaked.
     const references = sanitizeReferences(next, draftRef.current.references)
@@ -284,9 +312,9 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
 
   const pickGalleryImage = (image: GalleryImage) => {
     const target = models.find(item => item.id === draftRef.current.modelId) ?? model
-    const reference: ClientReference = { input: { type: 'gallery', id: image.id }, name: image.fileName, url: image.url }
+    const reference: ClientReference = { input: { type: 'gallery', id: image.id }, name: image.fileName, url: galleryMediaDisplay(image).src }
     const added = addReference(target, draftRef.current.references, reference)
-    if (added.error) { setError(added.error); return }
+    if (added.error) { setError(studioError('validation', added.error)); return }
     draftRef.current = { ...draftRef.current, references: added.references }
     setDraft(current => ({ ...current, references: added.references }))
     setGalleryPicker(false)
@@ -310,10 +338,10 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
   }, [reuseIntent, epoch])
 
   useEffect(() => () => {
-    // The studio panel is normally kept mounted, so previews are released on edit
-    // (see releaseDroppedReferences). This is only a safety net for a real unmount.
+    // A late FileReader must never append into a remounted page's fresh draft.
+    epoch.bump()
     releaseDroppedReferences(draftRef.current.references, [])
-  }, [])
+  }, [epoch])
 
   if (models.length === 0) return <div className="ims-empty ims-page-empty">
     <span className="ims-empty-art"><Icon name="create" size={38} /></span><h2>先添加一个生图模型</h2><p>每个模型拥有自己的参数表单。配置一次，就能在这里和对话中重复使用。</p><button className="ims-button ims-primary" onClick={onGoSettings}><Icon name="plus" />配置供应商与模型</button>
@@ -383,19 +411,19 @@ export function CreatePage({ state, draft, setDraft, onGenerated, onGoSettings, 
         <div className="ims-field"><label className="ims-field-label" htmlFor="ims-model">生图模型</label><select id="ims-model" className="ims-input" value={model?.id ?? ''} disabled={uploading > 0} onChange={event => chooseModel(models.find(item => item.id === event.target.value))}>{models.map(item => <option key={item.id} value={item.id}>{state.settings.providers.find(provider => provider.id === item.providerId)?.name} / {item.name}</option>)}</select></div>
         {model && <div className="ims-model-summary"><div><strong>{model.name}</strong><span>{provider?.name}</span></div><div className="ims-capabilities"><span>文生图</span>{supportsReferences(model) && <span>{model.reference.multiple ? '多图参考' : '图生图'}</span>}</div>{model.description && <p>{model.description}</p>}</div>}
         <div className="ims-dynamic-fields">
-          {basicFields.map(field => <DynamicField key={field.key} field={field} value={draft.params[field.key]} onChange={updateParams} onFocus={() => setLibraryTarget(paramTarget(field.key))} />)}
+          {basicFields.map(field => <DynamicField key={field.key} field={field} value={draft.params[field.key]} error={paramErrors[field.key]} onChange={updateParams} onFocus={() => setLibraryTarget(paramTarget(field.key))} />)}
           {model?.fields.length === 0 && <div className="ims-inline-empty"><Icon name="check" /><p>此模型没有额外参数，提示词即可开始创作。</p></div>}
-          {advancedFields.length > 0 && <><button className="ims-advanced-toggle" onClick={() => setAdvanced(value => !value)} aria-expanded={advanced}><Icon name="chevron" size={14} className={advanced ? 'ims-rotate' : ''} />高级参数 <span>{advancedFields.length}</span></button>{advanced && <div className="ims-advanced-fields">{advancedFields.map(field => <DynamicField key={field.key} field={field} value={draft.params[field.key]} onChange={updateParams} onFocus={() => setLibraryTarget(paramTarget(field.key))} />)}</div>}</>}
+          {advancedFields.length > 0 && <><button className="ims-advanced-toggle" onClick={() => setAdvanced(value => !value)} aria-expanded={advanced}><Icon name="chevron" size={14} className={advanced ? 'ims-rotate' : ''} />高级参数 <span>{advancedFields.length}</span></button>{advanced && <div className="ims-advanced-fields">{advancedFields.map(field => <DynamicField key={field.key} field={field} value={draft.params[field.key]} error={paramErrors[field.key]} onChange={updateParams} onFocus={() => setLibraryTarget(paramTarget(field.key))} />)}</div>}</>}
         </div>
         <button className="ims-button ims-primary ims-generate" disabled={!draft.prompt.trim() || busy} onClick={() => void generate()}>{generating || uploading > 0 ? <span className="ims-spinner" /> : <Icon name="sparkles" />}{generating ? '正在生成…' : uploading > 0 ? '正在读取参考图…' : '开始生成'}<span className="ims-button-shine" /></button>
         <p className="ims-generate-note">图片将自动保存到统一画廊</p>
       </aside>
     </section>
 
-    {error && <div className="ims-alert" role="alert"><Icon name="warning" /><div><strong>这次没有生成成功</strong><p>{error}</p></div><button onClick={() => setError('')} aria-label="关闭错误"><Icon name="close" /></button></div>}
+    {error && (() => { const issue = studioErrorOf(error); if (!issue) return null; return <div className="ims-alert" role="alert"><Icon name="warning" /><div><strong>{STUDIO_ERROR_TITLES[issue.kind]}</strong><p>{issue.message}</p></div><button onClick={() => setError(undefined)} aria-label="关闭错误"><Icon name="close" /></button></div> })()}
 
-    {(generating || results.length > 0) && <section className="ims-results"><div className="ims-section-heading"><div><span className="ims-eyebrow">RESULTS</span><h2>{generating ? '灵感正在成形' : '本次生成'}</h2></div><span>{results.length > 0 ? `${results.length} 张新作品` : '请稍候'}</span></div><div className="ims-result-grid">{generating ? <div className="ims-result-skeleton"><span className="ims-spinner" /><p>模型正在绘制画面</p></div> : results.map(image => <figure key={image.id} className="ims-result-card"><img src={image.url} alt={image.prompt} /><figcaption><span>{image.modelName}</span><time>{new Date(image.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time></figcaption></figure>)}</div></section>}
+    {(generating || results.length > 0) && <section className="ims-results"><div className="ims-section-heading"><div><span className="ims-eyebrow">RESULTS</span><h2>{generating ? '灵感正在成形' : '本次生成'}</h2></div><span>{results.length > 0 ? `${results.length} 张新作品` : '请稍候'}</span></div><div className="ims-result-grid">{generating ? <div className="ims-result-skeleton"><span className="ims-spinner" /><p>模型正在绘制画面</p></div> : results.map(image => { const media = galleryMediaDisplay(image); return <figure key={image.id} className="ims-result-card"><img src={media.src} width={media.width} height={media.height} alt={image.prompt} loading="lazy" /><figcaption><span>{image.modelName}</span><time>{new Date(image.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time></figcaption></figure> })}</div></section>}
 
-    {galleryPicker && model && <GalleryPicker draft={draft} capacity={maxReferences} active={active} onPick={pickGalleryImage} onClose={() => setGalleryPicker(false)} />}
+    {galleryPicker && model && <GalleryPicker draft={draft} modelId={model.id} capacity={maxReferences} active={active} onPick={pickGalleryImage} onClose={() => setGalleryPicker(false)} />}
   </div>
 }
